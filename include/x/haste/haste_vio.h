@@ -85,6 +85,12 @@ namespace x {
     std::vector<Vector3>
     computeSLAMCartesianFeaturesForState(const State &state);
 
+    /**
+     * Fork extension: access to the frontend, e.g. to inject your own event feature detector or per-patch tracker
+     * (HasteTracker::setEventFeatureDetector, HasteTracker::setPatchTrackerFactory). Call after setUp().
+     */
+    HasteTracker &getHasteTracker() { return haste_tracker_; }
+
   private:
     /**
      * Extended Kalman filter estimation back end.

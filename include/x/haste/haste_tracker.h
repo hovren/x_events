@@ -11,6 +11,7 @@
 #include <x/eklt/async_feature_tracker.h>
 #include <x/haste/haste_patch.h>
 #include <x/haste/event_feature_detector.h>
+#include <x/haste/event_patch_tracker.h>
 
 #include <deque>
 #include <limits>
@@ -63,7 +64,17 @@ namespace x {
     /**
      * Fork extension: replace the detector (e.g. with your own implementation) after setParams().
      */
-    void setEventFeatureDetector(EventFeatureDetectorPtr detector) { detector_ = std::move(detector); }
+    void setEventFeatureDetector(EventFeatureDetectorPtr detector) {
+      detector_ = std::move(detector);
+      detector_injected_ = static_cast<bool>(detector_);
+    }
+
+    /**
+     * Fork extension: replace the per-patch tracker (default: vendored HASTE, selected by haste_tracker_type).
+     * Applies to all patches seeded afterwards; pass an empty function to restore the default. See
+     * include/x/haste/event_patch_tracker.h for the contract. Not compatible with haste_bootstrap_from_frames.
+     */
+    void setPatchTrackerFactory(EventPatchTrackerFactory factory) { patch_tracker_factory_ = std::move(factory); }
 
     ~HasteTracker() override;
 
@@ -79,7 +90,7 @@ namespace x {
    */
     void bootstrapFeatureKLT(HastePatch &patch, const cv::Mat &last_image, const TiledImage &current_image, Interpolator* interpolator);
 
-    HypothesisTrackerPtr createHypothesisTracker(double t, double x, double y, double theta);
+    EventPatchTrackerPtr createHypothesisTracker(double t, double x, double y, double theta);
 
     /**
      * @brief add new features
@@ -134,6 +145,8 @@ namespace x {
 
     // fork extension: event-based detection state
     EventFeatureDetectorPtr detector_;
+    bool detector_injected_ = false;
+    EventPatchTrackerFactory patch_tracker_factory_;
     std::deque<Event> det_window_;
     double first_event_t_ = -1.0;
     double last_detection_t_ = -std::numeric_limits<double>::infinity();

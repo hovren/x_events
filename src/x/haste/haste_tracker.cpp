@@ -16,8 +16,10 @@
 #include <x/haste/tracking/haste_difference_tracker.hpp>
 #include <x/haste/tracking/haste_difference_star_tracker.hpp>
 #include <x/eklt/utils.h>
+#include <x/haste/haste_event_patch_tracker.h>
 
 #include <chrono>
+#include <stdexcept>
 #include <iomanip>
 #include <iostream>
 
@@ -33,7 +35,7 @@ void HasteTracker::setParams(const Params &params) {
 
   // fork extension: event-based detection implies frame-free mode
   setFrameFree(params.haste_event_detection, params.img_width, params.img_height);
-  if (params.haste_event_detection)
+  if (params.haste_event_detection && !detector_injected_)  // keep a detector injected by the user
     detector_ = makeEventFeatureDetector(params);
 }
 
@@ -229,7 +231,7 @@ bool HasteTracker::updatePatch(AsyncPatch &async_patch, const Event &event) {
     return false;
   }
 
-  auto update_type = patch.hypothesis_tracker_->pushEvent(event.ts, event.x, event.y);
+  auto update_type = patch.hypothesis_tracker_->pushEvent(event);
 
   // push event to accumulate features, but don't go any further
   if (params_.haste_bootstrap_from_frames && !patch.initialized_)
@@ -237,15 +239,15 @@ bool HasteTracker::updatePatch(AsyncPatch &async_patch, const Event &event) {
 
   switch (update_type) {
 
-    case haste::HypothesisPatchTracker::kOutOfRange:
-    case haste::HypothesisPatchTracker::kInitializingEvent:
+    case EventPatchTracker::Update::kOutOfRange:
+    case EventPatchTracker::Update::kInitializing:
       // skip
       return false;
-    case haste::HypothesisPatchTracker::kRegularEvent:
+    case EventPatchTracker::Update::kRegular:
       // confirm last position
       patch.confirmLastPosition(patch.hypothesis_tracker_->t());
       break;
-    case haste::HypothesisPatchTracker::kStateEvent: {
+    case EventPatchTracker::Update::kState: {
       const double t_state = patch.hypothesis_tracker_->t();
       const cv::Point2d c_state{patch.hypothesis_tracker_->x(), patch.hypothesis_tracker_->y()};
 
@@ -403,7 +405,12 @@ void HasteTracker::bootstrapFeatureKLT(HastePatch &patch, const cv::Mat &last_im
 //    if (error > 5) {
 //      std::cerr << "Patch completely off already: HASTE: " << patch.hypothesis_tracker_->x() << ", " << patch.hypothesis_tracker_->y() << " KLT: " << next_points[0] << std::endl;
 //    }
-    const auto &[et, ex, ey] =  patch.hypothesis_tracker_->event_window().middleEvent();
+    // bootstrapping manipulates HASTE internals: only possible with the default (HASTE) patch tracker
+    auto haste_adapter = std::dynamic_pointer_cast<HasteEventPatchTracker>(patch.hypothesis_tracker_);
+    if (!haste_adapter)
+      throw std::runtime_error("haste_bootstrap_from_frames requires the default HASTE patch tracker");
+    const auto &haste_tracker = haste_adapter->haste();
+    const auto &[et, ex, ey] =  haste_tracker->event_window().middleEvent();
     haste::CorrelationTracker::Hypothesis bootstrapped_hypothesis {et, next_points[0].x, next_points[0].y, 0};
 
     double v_m;
@@ -433,26 +440,44 @@ void HasteTracker::bootstrapFeatureKLT(HastePatch &patch, const cv::Mat &last_im
 
     new_template = ((new_template - new_template.minCoeff()) / (new_template.maxCoeff() - new_template.minCoeff())).matrix();
 
-    patch.hypothesis_tracker_->initializeTrackerWithTemplate(new_template, bootstrapped_hypothesis);
+    haste_tracker->initializeTrackerWithTemplate(new_template, bootstrapped_hypothesis);
     patch.initialized_ = true;
   }
 }
 
 
-HypothesisTrackerPtr HasteTracker::createHypothesisTracker(double t, double x, double y, double theta) {
-  switch (params_.haste_tracker_type) {
+EventPatchTrackerPtr HasteTracker::createHypothesisTracker(double t, double x, double y, double theta) {
+  // fork extension: user-provided per-patch tracker
+  if (patch_tracker_factory_) {
+    auto tracker = patch_tracker_factory_(t, x, y, theta, params_);
+    if (!tracker)
+      throw std::runtime_error("patch tracker factory returned nullptr");
+    return tracker;
+  }
+
+  return makeHastePatchTracker(t, x, y, theta, params_);
+}
+
+EventPatchTrackerPtr x::makeHastePatchTracker(double t, double x, double y, double theta, const Params &params) {
+  HypothesisTrackerPtr haste_tracker;
+  switch (params.haste_tracker_type) {
     case HasteTrackerType::CORRELATION:
-      return std::make_shared<haste::CorrelationTracker>(t, x, y, theta);
+      haste_tracker = std::make_shared<haste::CorrelationTracker>(t, x, y, theta);
+      break;
     case HasteTrackerType::HASTE_CORRELATION:
-      return std::make_shared<haste::HasteCorrelationTracker>(t, x, y, theta);
+      haste_tracker = std::make_shared<haste::HasteCorrelationTracker>(t, x, y, theta);
+      break;
     case HasteTrackerType::HASTE_CORRELATION_STAR:
-      return std::make_shared<haste::HasteCorrelationStarTracker>(t, x, y, theta);
+      haste_tracker = std::make_shared<haste::HasteCorrelationStarTracker>(t, x, y, theta);
+      break;
     case HasteTrackerType::HASTE_DIFFERENCE:
-      return std::make_shared<haste::HasteDifferenceTracker>(t, x, y, theta);
+      haste_tracker = std::make_shared<haste::HasteDifferenceTracker>(t, x, y, theta);
+      break;
     case HasteTrackerType::HASTE_DIFFERENCE_STAR:
     default:
-      return std::make_shared<haste::HasteDifferenceStarTracker>(t, x, y, theta);
+      haste_tracker = std::make_shared<haste::HasteDifferenceStarTracker>(t, x, y, theta);
   }
+  return std::make_shared<HasteEventPatchTracker>(std::move(haste_tracker));
 }
 
 
@@ -480,4 +505,30 @@ void HasteTracker::discardPatch(AsyncPatch &async_patch) {
 }
 
 
+// ---------------------------------------------------------------------------------------------------------------------
+// HasteEventPatchTracker (include/x/haste/haste_event_patch_tracker.h). Implemented here because the vendored HASTE
+// headers define non-inline functions and can therefore only be included in a single translation unit.
 
+EventPatchTracker::Update HasteEventPatchTracker::pushEvent(const Event &event) {
+  // identical call to the one HasteTracker::updatePatch made before the interface was introduced
+  switch (haste_->pushEvent(event.ts, event.x, event.y)) {
+    case haste::HypothesisPatchTracker::kOutOfRange:
+      return Update::kOutOfRange;
+    case haste::HypothesisPatchTracker::kInitializingEvent:
+      return Update::kInitializing;
+    case haste::HypothesisPatchTracker::kRegularEvent:
+      return Update::kRegular;
+    case haste::HypothesisPatchTracker::kStateEvent:
+    default:
+      return Update::kState;
+  }
+}
+
+double HasteEventPatchTracker::t() const { return haste_->t(); }
+double HasteEventPatchTracker::x() const { return haste_->x(); }
+double HasteEventPatchTracker::y() const { return haste_->y(); }
+double HasteEventPatchTracker::theta() const { return haste_->theta(); }
+
+// The documentation (README.md, event_feature_detector.h) states the number of in-patch events HASTE needs before
+// its first state; keep it in sync with the vendored tracker.
+static_assert(haste::HypothesisPatchTracker::kEventWindowSize == 97, "update the docs: HASTE event window size");

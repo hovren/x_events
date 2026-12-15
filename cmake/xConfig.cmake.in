@@ -1,0 +1,29 @@
+# Package config for the plain-CMake build of x (fork extension). Usage:
+#   find_package(x REQUIRED)
+#   target_link_libraries(my_app PRIVATE x::x)
+include(CMakeFindDependencyMacro)
+
+find_dependency(OpenCV)
+find_dependency(Eigen3 3.4 NO_MODULE)
+find_dependency(easy_profiler)
+
+if("@X_GLOG@" STREQUAL "glog::glog")
+  find_dependency(glog CONFIG)
+else()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(GLOG REQUIRED IMPORTED_TARGET libglog)
+endif()
+
+if("@X_CERES_MODE@" STREQUAL "Ceres::ceres" OR "@X_CERES_MODE@" STREQUAL "ceres")
+  find_dependency(Ceres)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/xTargets.cmake")
+
+if(NOT ("@X_CERES_MODE@" STREQUAL "Ceres::ceres" OR "@X_CERES_MODE@" STREQUAL "ceres"))
+  # Ceres was found without its CMake config when x was built: look it up the same way and attach it
+  find_path(X_CERES_INCLUDE_DIR ceres/ceres.h REQUIRED)
+  find_library(X_CERES_LIBRARY ceres REQUIRED)
+  set_property(TARGET x::x APPEND PROPERTY INTERFACE_INCLUDE_DIRECTORIES "${X_CERES_INCLUDE_DIR}")
+  set_property(TARGET x::x APPEND PROPERTY INTERFACE_LINK_LIBRARIES "${X_CERES_LIBRARY}")
+endif()

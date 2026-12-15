@@ -10,6 +10,7 @@
 
 #include <utility>
 #include <x/haste/types.h>
+#include <x/haste/event_patch_tracker.h>
 
 
 namespace x {
@@ -81,8 +82,9 @@ namespace x {
     /**
      * Nomenclature of HASTE is not compatible with the one we use in X. A tracker indeed tracks just a single patch in
      * HASTE --> our HastePatch therefore owns one hypothesis_tracker.
+     * Fork extension: any EventPatchTracker (default: HasteEventPatchTracker wrapping a vendored HASTE tracker).
      */
-    x::HypothesisTrackerPtr hypothesis_tracker_;
+    x::EventPatchTrackerPtr hypothesis_tracker_;
   };
 
 }

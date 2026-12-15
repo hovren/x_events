@@ -16,6 +16,23 @@ cmake_minimum_required(VERSION 2.8.3)
 cmake_policy(SET CMP0048 NEW)  # avoids CMAKE_PROJECT_VERSION warning
 project(x)
 
+# Fork extension: build either as a catkin package (ROS, default when catkin is found, as upstream) or as a plain
+# CMake library with install/export (no ROS): cmake -S . -B build -DX_USE_CATKIN=OFF. See README.md.
+# Default: catkin mode when invoked by catkin_tools / catkin_make (they pass CATKIN_DEVEL_PREFIX), else plain CMake.
+if(DEFINED CATKIN_DEVEL_PREFIX)
+  set(X_USE_CATKIN_DEFAULT ON)
+else()
+  set(X_USE_CATKIN_DEFAULT OFF)
+endif()
+option(X_USE_CATKIN "Build as a catkin package (ROS). OFF: plain CMake library" ${X_USE_CATKIN_DEFAULT})
+option(X_BUILD_EXAMPLES "Plain CMake only: build the ROS-free examples in examples/" ON)
+if(NOT X_USE_CATKIN)
+  # modern policies (e.g. CMP0022: export the link interface as usage requirements) for the plain library build;
+  # the catkin build keeps the upstream behaviour
+  cmake_minimum_required(VERSION 3.16)
+  cmake_policy(VERSION 3.16)
+endif()
+
 set(CMAKE_BUILD_TYPE Release)
 
 # Set definitions
@@ -60,6 +77,7 @@ if(NOT ${OpenCV_FOUND})
   endif()
 endif()
 
+if(X_USE_CATKIN)
 find_package(catkin REQUIRED COMPONENTS
   cmake_modules
   ${OPENCV_PACKAGE}
@@ -71,6 +89,24 @@ find_package(catkin REQUIRED COMPONENTS
 find_package(Eigen3 REQUIRED)
 #message("Eigen version: ${Eigen3_VERSION}")
 find_package(easy_profiler_catkin REQUIRED)
+else()
+  # plain CMake dependencies (fork extension)
+  find_package(Eigen3 3.4 REQUIRED NO_MODULE)   # >= 3.4 needed by the vendored HASTE (array indexing)
+  find_package(easy_profiler REQUIRED)
+  # glog: CMake config if available, else pkg-config
+  find_package(glog CONFIG QUIET)
+  if(NOT TARGET glog::glog)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(GLOG REQUIRED IMPORTED_TARGET libglog)
+  endif()
+  # Ceres headers are included through include/x/eklt/types.h; the library is only used by the EKLT optimizer.
+  # CeresConfig.cmake may reject Eigen 3.4 if Ceres was built against an older Eigen, so fall back to a plain lookup.
+  find_package(Ceres QUIET)
+  if(NOT TARGET Ceres::ceres AND NOT TARGET ceres)
+    find_path(X_CERES_INCLUDE_DIR ceres/ceres.h REQUIRED)
+    find_library(X_CERES_LIBRARY ceres REQUIRED)
+  endif()
+endif()
 
 
 # Set build flags, depending on the architecture
@@ -105,6 +141,7 @@ endif()
 #set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -g -Og -fno-omit-frame-pointer -fsanitize=address") # REMOVE ME LATER
 #set(CMAKE_LINKER_FLAGS "${CMAKE_LINKER_FLAGS} -g -Og -fno-omit-frame-pointer -fsanitize=address") # REMOVE ME LATER
 
+if(X_USE_CATKIN)
 # For downstream packages in catkin
 set(EIGEN3_INCLUDE_DIRS ${EIGEN3_INCLUDE_DIR})
 set(EIGEN3_LIBRARIES ${EIGEN3_LIBRARIES})
@@ -129,6 +166,7 @@ include_directories (SYSTEM
   ${easy_profiler_catkin_INCLUDE_DIRS}
   ${glog_catkin_INCLUDE_DIRS}
 )
+endif()
 
 set (SOURCE
   src/x/ekf/ekf.cpp
@@ -174,9 +212,52 @@ add_library (x ${SOURCE})
 
 target_compile_definitions(x PUBLIC -DUSING_EASY_PROFILER)
 
+if(X_USE_CATKIN)
 # Additional libraries to link against
 target_link_libraries(x
   ${OpenCV_LIBRARIES}
   ${catkin_LIBRARIES}
   ${easy_profiler_catkin_LIBRARIES}
 )
+else()
+  # ---------------------------------------------------------------------------------------------------------------
+  # Plain CMake library (fork extension): usage requirements, install and export as x::x
+  include(GNUInstallDirs)
+  add_library(x::x ALIAS x)
+  set_target_properties(x PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_compile_features(x PUBLIC cxx_std_17)
+  target_include_directories(x PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    $<BUILD_INTERFACE:${OpenCV_INCLUDE_DIRS}>)
+  # the Eigen plugin changes Eigen's MatrixBase, so every consumer must compile with it
+  target_compile_definitions(x PUBLIC "EIGEN_MATRIXBASE_PLUGIN=<x/common/eigen_matrix_base_plugin.h>")
+  if(TARGET glog::glog)
+    set(X_GLOG glog::glog)
+  else()
+    set(X_GLOG PkgConfig::GLOG)
+  endif()
+  if(TARGET Ceres::ceres)
+    set(X_CERES Ceres::ceres)
+  elseif(TARGET ceres)
+    set(X_CERES ceres)
+  else()
+    target_include_directories(x PUBLIC $<BUILD_INTERFACE:${X_CERES_INCLUDE_DIR}>)
+    set(X_CERES $<BUILD_INTERFACE:${X_CERES_LIBRARY}>)   # re-attached for installs in xConfig.cmake
+  endif()
+  set(X_CERES_MODE ${X_CERES})
+  target_link_libraries(x PUBLIC ${OpenCV_LIBRARIES} Eigen3::Eigen easy_profiler ${X_GLOG} ${X_CERES})
+
+  install(TARGETS x EXPORT xTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  install(EXPORT xTargets NAMESPACE x:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/x)
+  configure_file(cmake/xConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/xConfig.cmake @ONLY)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/xConfig.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/x)
+
+  if(X_BUILD_EXAMPLES)
+    add_subdirectory(examples)
+  endif()
+endif()
