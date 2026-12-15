@@ -32,6 +32,23 @@ namespace x {
 
     virtual void onPostEvent() {};
 
+    /**
+     * Fork extension: called for every event at the top of the per-event loop in processEvents(), before the event
+     * is passed to the patches. Used by HasteTracker to buffer the detection window and to feed event detectors.
+     */
+    virtual void onEvent(const Event &event) { (void) event; };
+
+    /**
+     * Fork extension: frame-free mode. If enabled, processEvents() does not wait for a first image, onInit() is never
+     * called and images passed to processImage() are only kept (latest one) for visualization.
+     * @param width,height image size, used to return a blank image from getCurrentImage() when no image is present
+     */
+    void setFrameFree(bool frame_free, int width, int height) {
+      frame_free_ = frame_free;
+      img_width_ = width;
+      img_height_ = height;
+    }
+
     void setAsyncFrontendParams(const AsyncFrontendParams& async_frontend_params);
 
     void setCamera(const Camera &camera) {
@@ -54,6 +71,8 @@ namespace x {
                          const ImageBuffer::iterator &image_it, int patch_size);
 
     TiledImage getCurrentImage() {
+      if (images_.empty() || !got_first_image_)  // frame-free mode without images
+        return TiledImage(cv::Mat::zeros(img_height_, img_width_, CV_8UC1));
       return current_image_it_->second;
     }
 
@@ -68,6 +87,11 @@ namespace x {
     double most_current_time_;
     AsyncFrontendParams params_;
     EventsPerformanceLoggerPtr event_perf_logger_;
+
+    // fork extension: frame-free mode, see setFrameFree()
+    bool frame_free_ = false;
+    int img_width_ = 0;
+    int img_height_ = 0;
 
 
   private:

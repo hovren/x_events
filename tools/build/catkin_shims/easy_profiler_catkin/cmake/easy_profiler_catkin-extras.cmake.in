@@ -1,0 +1,4 @@
+find_package(easy_profiler REQUIRED)
+get_target_property(EP_SHIM_INC easy_profiler INTERFACE_INCLUDE_DIRECTORIES)
+list(APPEND easy_profiler_catkin_INCLUDE_DIRS ${EP_SHIM_INC})
+list(APPEND easy_profiler_catkin_LIBRARIES easy_profiler)

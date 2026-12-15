@@ -296,6 +296,19 @@ namespace x {
 
       success &= loadAsyncFrontendParams("haste_", params.haste_async_frontend_params, getParam);
 
+      // Fork extension: event-based detection parameters are optional (missing keys keep the stock defaults), so
+      // that existing parameter files continue to load.
+      getParam("haste_event_detection", params.haste_event_detection);
+      getParam("haste_detector_type", params.haste_detector_type);
+      getParam("haste_det_window_s", params.haste_det_window_s);
+      getParam("haste_det_min_interval_s", params.haste_det_min_interval_s);
+      getParam("haste_det_min_events", params.haste_det_min_events);
+      getParam("haste_det_min_running", params.haste_det_min_running);
+      getParam("haste_init_timeout_s", params.haste_init_timeout_s);
+      getParam("haste_fix_init_track", params.haste_fix_init_track);
+      getParam("haste_efast_window_s", params.haste_efast_window_s);
+      getParam("haste_efast_min_score", params.haste_efast_min_score);
+
       std::string haste_tracker_type;
       success &= getParam("haste_tracker_type", haste_tracker_type);
       params.haste_tracker_type = x::stringToHasteTrackerType(haste_tracker_type);

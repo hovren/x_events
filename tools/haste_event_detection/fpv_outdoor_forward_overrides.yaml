@@ -1,0 +1,28 @@
+# UZH-FPV (Delmerico et al., ICRA 2019) DAVIS346, "outdoor forward" setup, merged on top of
+# x_evaluate/params_rpg_fpv.yaml (which holds the indoor_45 calibration).
+# Source: http://rpg.ifi.uzh.ch/datasets/uzh-fpv/calib/outdoor_forward_calib_davis.zip,
+#   camchain-imucam-..outdoor_forward_calib_davis_imu.yaml (Kalibr). Converted with the same convention as the
+#   indoor_45 values in params_rpg_fpv.yaml (checked: reproduces them from indoor_45_calib_davis.zip):
+#   fx/width, fy/height, cx/width, cy/height; q_ic and p_ic = rotation (as -conj(quat(R_cam_imu)), i.e. the sign convention of the file) and translation of
+#   T_imu_cam = T_cam_imu^-1;
+#   time_offset = timeshift_cam_imu. IMU noise densities are identical in both calibrations (imu.yaml).
+cam1_fx: 0.5035832090197498
+cam1_fy: 0.6696579016542682
+cam1_cx: 0.4737305943179155
+cam1_cy: 0.5422025806995272
+cam1_dist_model: equidistant
+cam1_dist_params: [-0.03560363132286886, 0.001974723646350411, -0.0045671620060236855, 0.0011707729112974909]
+cam1_img_width: 346
+cam1_img_height: 260
+cam1_q_ic: [-0.99996498, 0.00339408, -0.00716029, -0.0026921]  # [w, x, y, z]
+cam1_p_ic: [0.00181741, 0.00678784, 0.02308541]
+cam1_time_offset: 0.005808240975061038
+
+# Initial state for outdoor_forward_1 at the first ground-truth sample (t = 1540113194.618, 28.4 s into the bag),
+# from /groundtruth/pose: p = mean over 100 ms, v = displacement over 100 ms / 100 ms, q = first sample.
+# Note: the mean DAVIS accelerometer reading of the first 0.5 s (static) deviates by 15.7 deg from the gravity
+# direction predicted by this q. Correcting q for it made every frontend (also frame-based xVIO) diverge, while the
+# raw ground-truth attitude gives xVIO 2.98 % MPE, so the raw value is used.
+p: [-1.1807291949002354, -5.961641196512827, -0.2132398614849023]
+v: [0.006403040995208154, 0.00618006660251886, -0.014181862669407012]
+q: [-0.296199168209712, 0.203688444004243, 0.691161966293528, -0.626954708795036]  # [w,x,y,z]

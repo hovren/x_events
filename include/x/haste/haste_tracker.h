@@ -10,6 +10,10 @@
 #include <x/vision/camera.h>
 #include <x/eklt/async_feature_tracker.h>
 #include <x/haste/haste_patch.h>
+#include <x/haste/event_feature_detector.h>
+
+#include <deque>
+#include <limits>
 
 
 namespace x {
@@ -44,10 +48,24 @@ namespace x {
      */
     bool updatePatch(AsyncPatch &patch, const Event &event) override;
 
-    void setParams(const Params &params) {
-      params_ = params;
-      setAsyncFrontendParams(params.haste_async_frontend_params);
-    }
+    void setParams(const Params &params);
+
+    /**
+     * Fork extension (event-based detection): buffers the detection window and feeds the event detector.
+     */
+    void onEvent(const Event &event) override;
+
+    /**
+     * Fork extension (event-based detection): refill trigger, runs the detector after the event has been processed.
+     */
+    void onPostEvent() override;
+
+    /**
+     * Fork extension: replace the detector (e.g. with your own implementation) after setParams().
+     */
+    void setEventFeatureDetector(EventFeatureDetectorPtr detector) { detector_ = std::move(detector); }
+
+    ~HasteTracker() override;
 
   private:
 
@@ -100,7 +118,29 @@ namespace x {
       return (p.y < 0 || p.y >= params_.img_height || p.x < 0 || p.x >= params_.img_width);
     }
 
+    /**
+     * Fork extension: true if new features are needed (stock rule + optional running-patch rule)
+     */
+    bool needsNewFeatures() const;
+
+    /**
+     * Fork extension: run the event detector on the current window and seed lost slots with the result.
+     */
+    void detectAndSeedFeatures(double t_end);
+
+    void logFeatureEvent(const std::string &type, const HastePatch &patch, double t, double dt);
+
     Params params_;
+
+    // fork extension: event-based detection state
+    EventFeatureDetectorPtr detector_;
+    std::deque<Event> det_window_;
+    double first_event_t_ = -1.0;
+    double last_detection_t_ = -std::numeric_limits<double>::infinity();
+    struct {
+      long detections = 0, seeded = 0, initialized = 0, timeouts = 0, lost_running = 0;
+      double sum_init_latency = 0.0;
+    } det_stats_;
 
     // patch parameters
     HastePatches patches_;

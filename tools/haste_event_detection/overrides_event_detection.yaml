@@ -1,0 +1,13 @@
+# Fork extension: event-based detection for HASTE (see README.md). Merge on top of an x_evaluate params file.
+haste_event_detection: true
+haste_detector_type: efast
+haste_det_window_s: 0.05        # 50 ms detection window (seed timestamps = end of this window)
+haste_det_min_interval_s: 0.05  # at most one detection per 50 ms
+haste_det_min_events: 1000
+haste_det_min_running: -1
+haste_init_timeout_s: 0.5
+haste_fix_init_track: false   # Fix A: optional, did not help in the first tests (see README)
+haste_efast_window_s: 0.01      # stand-in: eFAST corner events of the last 10 ms only
+haste_efast_min_score: 3
+haste_enable_outlier_removal: true
+haste_bootstrap_from_frames: false

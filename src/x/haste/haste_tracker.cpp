@@ -17,11 +17,142 @@
 #include <x/haste/tracking/haste_difference_star_tracker.hpp>
 #include <x/eklt/utils.h>
 
+#include <chrono>
+#include <iomanip>
+#include <iostream>
+
 using namespace x;
 
 HasteTracker::HasteTracker(Camera camera, Params params, EventsPerformanceLoggerPtr event_perf_logger)
   : AsyncFeatureTracker(std::move(camera), params.haste_async_frontend_params, std::move(event_perf_logger))
   , params_(std::move(params)) {}
+
+void HasteTracker::setParams(const Params &params) {
+  params_ = params;
+  setAsyncFrontendParams(params.haste_async_frontend_params);
+
+  // fork extension: event-based detection implies frame-free mode
+  setFrameFree(params.haste_event_detection, params.img_width, params.img_height);
+  if (params.haste_event_detection)
+    detector_ = makeEventFeatureDetector(params);
+}
+
+HasteTracker::~HasteTracker() {
+  if (det_stats_.detections > 0 || det_stats_.initialized > 0) {
+    std::cout << "[HASTE] detections: " << det_stats_.detections
+              << ", seeded: " << det_stats_.seeded
+              << ", HASTE-initialized: " << det_stats_.initialized
+              << ", mean seed->init latency: "
+              << (det_stats_.initialized > 0 ? 1e3 * det_stats_.sum_init_latency / det_stats_.initialized : 0.0)
+              << " ms, init timeouts: " << det_stats_.timeouts
+              << ", lost after init: " << det_stats_.lost_running << std::endl;
+  }
+}
+
+void HasteTracker::logFeatureEvent(const std::string &type, const HastePatch &patch, double t, double dt) {
+  if (event_perf_logger_)
+    event_perf_logger_->haste_feature_events_csv.addRow(type, patch.getId(), t, patch.t_init_,
+                                                        patch.getCenter().x, patch.getCenter().y, dt);
+}
+
+void HasteTracker::onEvent(const Event &event) {
+  if (!params_.haste_event_detection)
+    return;
+
+  if (patches_.empty()) {
+    // create the (fixed size) slot pool on the first event; all slots start lost and are filled by the detector.
+    // patches_ must never be resized afterwards, as discardPatch() stores indices computed from addresses.
+    patches_.reserve(params_.haste_max_corners);
+    for (int i = 0; i < params_.haste_max_corners; i++) {
+      patches_.emplace_back(params_, event_perf_logger_);
+      lost_indices_.push_back(i);
+    }
+    first_event_t_ = event.ts;
+  }
+
+  // detection window: events of the last haste_det_window_s seconds
+  det_window_.push_back(event);
+  while (!det_window_.empty() && det_window_.front().ts < event.ts - params_.haste_det_window_s)
+    det_window_.pop_front();
+
+  if (detector_)
+    detector_->addEvent(event);
+}
+
+bool HasteTracker::needsNewFeatures() const {
+  // stock refill rule, as in onNewImageReceived()
+  if (lost_indices_.size() > static_cast<size_t>(params_.haste_max_corners - params_.haste_min_corners))
+    return true;
+
+  // optional: count patches with a running HASTE state (seeded but still initializing ones do not count)
+  if (params_.haste_det_min_running > 0) {
+    int running = 0;
+    for (const auto &p : patches_)
+      if (!p.lost_ && p.haste_running_)
+        ++running;
+    if (running < params_.haste_det_min_running)
+      return true;
+  }
+  return false;
+}
+
+void HasteTracker::onPostEvent() {
+  if (!params_.haste_event_detection || det_window_.empty() || !detector_)
+    return;
+
+  const double t = det_window_.back().ts;
+
+  // cheap checks first: full window available, rate limit, enough events, free slots
+  if (t - first_event_t_ < params_.haste_det_window_s)
+    return;
+  if (t - last_detection_t_ < params_.haste_det_min_interval_s)
+    return;
+  if (static_cast<int>(det_window_.size()) < params_.haste_det_min_events)
+    return;
+  if (lost_indices_.empty() || !needsNewFeatures())
+    return;
+
+  detectAndSeedFeatures(t);
+}
+
+void HasteTracker::detectAndSeedFeatures(double t_end) {
+  const auto wall_start = std::chrono::steady_clock::now();
+
+  std::vector<cv::Point2d> active;
+  for (AsyncPatch *p : getActivePatches())
+    active.push_back(p->getCenter());
+
+  const int max_n = static_cast<int>(lost_indices_.size());
+  const int border = (params_.haste_patch_size - 1) / 2;
+  auto features = detector_->detect(det_window_, t_end, active, max_n,
+                                    params_.haste_async_frontend_params.detection_min_distance, border);
+
+  int n_seeded = 0;
+  for (const auto &f : features) {
+    if (lost_indices_.empty())
+      break;
+    const int index = lost_indices_.back();
+    lost_indices_.pop_back();
+
+    // non-centred initialization: the HypothesisPatchTracker starts at the seed time and builds its template from
+    // the next kEventWindowSize in-patch events with ts >= f.t
+    HastePatch &patch = patches_[index];
+    patch.reset(f.pt, f.t);
+    patch.hypothesis_tracker_ = createHypothesisTracker(f.t, f.pt.x, f.pt.y, 0);
+    logFeatureEvent("seed", patch, f.t, 0.0);
+    ++n_seeded;
+  }
+
+  last_detection_t_ = t_end;
+  ++det_stats_.detections;
+  det_stats_.seeded += n_seeded;
+
+  const double wall_ms =
+    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_start).count();
+  if (event_perf_logger_)
+    event_perf_logger_->haste_detections_csv.addRow(t_end, static_cast<int>(det_window_.size()), max_n,
+                                                    static_cast<int>(features.size()), wall_ms);
+}
 
 void HasteTracker::initPatches(HastePatches &patches, std::vector<int> &lost_indices, const int &corners,
                               const ImageBuffer::iterator &image_it) {
@@ -89,6 +220,15 @@ bool HasteTracker::updatePatch(AsyncPatch &async_patch, const Event &event) {
   if (patch.lost_ || patch.getCurrentTime() > event.ts)
     return false;
 
+  // fork extension: discard seeds that HASTE could not initialize in time (e.g. too few events in the patch)
+  if (params_.haste_init_timeout_s > 0 && !params_.haste_bootstrap_from_frames && !patch.haste_running_ &&
+      event.ts - patch.t_init_ > params_.haste_init_timeout_s) {
+    ++det_stats_.timeouts;
+    logFeatureEvent("timeout", patch, event.ts, event.ts - patch.t_init_);
+    discardPatch(patch);
+    return false;
+  }
+
   auto update_type = patch.hypothesis_tracker_->pushEvent(event.ts, event.x, event.y);
 
   // push event to accumulate features, but don't go any further
@@ -105,9 +245,29 @@ bool HasteTracker::updatePatch(AsyncPatch &async_patch, const Event &event) {
       // confirm last position
       patch.confirmLastPosition(patch.hypothesis_tracker_->t());
       break;
-    case haste::HypothesisPatchTracker::kStateEvent:
-      patch.updateCenter(patch.hypothesis_tracker_->t(), {patch.hypothesis_tracker_->x(), patch.hypothesis_tracker_->y()});
+    case haste::HypothesisPatchTracker::kStateEvent: {
+      const double t_state = patch.hypothesis_tracker_->t();
+      const cv::Point2d c_state{patch.hypothesis_tracker_->x(), patch.hypothesis_tracker_->y()};
+
+      if (!patch.haste_running_) {
+        // first state: HASTE has just built its template (at the time of the middle event of its event window)
+        patch.haste_running_ = true;
+        patch.t_haste_init_ = t_state;
+        ++det_stats_.initialized;
+        det_stats_.sum_init_latency += t_state - patch.t_init_;
+        logFeatureEvent("init", patch, t_state, t_state - patch.t_init_);
+
+        if (params_.haste_fix_init_track && !params_.haste_bootstrap_from_frames) {
+          // Fix A: start the track at the HASTE initialization instead of appending to the seed point. Otherwise
+          // (t_seed, seed) -> (t_state, seed) is a stationary segment, which the interpolator turns into a zero-flow
+          // feature measurement, although nothing is known about the motion between t_seed and t_state.
+          patch.resetTrack(t_state, c_state);
+          break;
+        }
+      }
+      patch.updateCenter(t_state, c_state);
       break;
+    }
   }
 
   if (shouldDiscard(patch)) {
@@ -312,6 +472,11 @@ void HasteTracker::discardPatch(AsyncPatch &async_patch) {
   // if the patch has been lost record it in lost_indices_
   patch.lost_ = true;
   lost_indices_.push_back(&patch - &patches_[0]);
+
+  if (patch.haste_running_) {
+    ++det_stats_.lost_running;
+    logFeatureEvent("lost", patch, patch.getCurrentTime(), patch.getCurrentTime() - patch.t_haste_init_);
+  }
 }
 
 

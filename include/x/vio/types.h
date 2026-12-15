@@ -361,6 +361,29 @@ namespace x
     int haste_min_corners = 60; // Minimum features allowed to be tracked
     bool haste_bootstrap_from_frames = false;
     bool haste_bootstrap_with_unit_length_of = true;
+
+    /**
+     * Event-based feature detection for HASTE (fork extension, see README). All defaults reproduce stock behaviour.
+     */
+    // If true: frame-free mode. APS frames are not used for detection (only kept for visualization), the patch pool
+    // is created on the first event and new features come from the EventFeatureDetector (haste_detector_type).
+    bool haste_event_detection = false;
+    std::string haste_detector_type = "efast";   // stand-in detector, see include/x/haste/efast_detector.h
+    double haste_det_window_s = 0.05;            // length of the event window handed to the detector [s]
+    double haste_det_min_interval_s = 0.05;      // rate limit: minimum time between two detections [s]
+    int haste_det_min_events = 1000;             // minimum number of events in the window to run a detection
+    // Optional extra trigger: detect if fewer than this many patches have a running HASTE state (<= 0: disabled).
+    int haste_det_min_running = -1;
+    // Discard a seeded patch if HASTE did not initialize within this time after the seed timestamp (<= 0: disabled).
+    double haste_init_timeout_s = -1.0;
+    // "Fix A": at the first HASTE state event of a patch, reset the track instead of appending to it, so that the
+    // seed position at the seed time and the template position at the HASTE initialization time do not form a fake
+    // stationary segment that the interpolator would turn into a zero-flow measurement.
+    bool haste_fix_init_track = false;
+    // eFAST stand-in detector (Mueggler et al., BMVC 2017): only corner events of the last haste_efast_window_s
+    // seconds of the detection window are used. Seed timestamps are set to the end of the full detection window.
+    double haste_efast_window_s = 0.01;
+    int haste_efast_min_score = 3;               // min. number of corner events in the 3x3 neighbourhood of a seed
   };
 
   /**

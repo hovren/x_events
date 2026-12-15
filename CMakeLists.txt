@@ -166,6 +166,8 @@ set (SOURCE
   src/x/eklt/async_feature_tracker.cpp
   src/x/haste/haste_tracker.cpp
   src/x/haste/haste_vio.cpp
+  src/x/haste/event_feature_detector.cpp
+  src/x/haste/efast_detector.cpp
 )
 
 add_library (x ${SOURCE})

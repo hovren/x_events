@@ -91,7 +91,7 @@ public:
 std::vector<x::MatchList> x::AsyncFeatureTracker::processEvents(const EventArray::ConstPtr &msg) {
   std::vector<MatchList> match_lists_for_ekf_updates;
 
-  if (!got_first_image_) {
+  if (!got_first_image_ && !frame_free_) {
     // TODO (Florian, Jeff): define logging policy for x, do we just use cout?
 //    LOG_EVERY_N(INFO, 20) << "Events dropped since no image present.";
     std::cout << "Events dropped since no image present." << std::endl;
@@ -111,12 +111,16 @@ std::vector<x::MatchList> x::AsyncFeatureTracker::processEvents(const EventArray
       // TODO (Florian, Jeff): define logging policy for x, do we just use cout?
       std::cout << "Processing event behind most current time: " << std::setprecision(15) << ev.ts << " < " << most_current_time_ << ". Events might not be in order!" << std::endl;
 
+    // fork extension: per-event hook (e.g. detection window buffering, event-based detectors)
+    onEvent(ev);
+
     // go through each patch and update the event frame with the new event
     for (AsyncPatch* patch: getActivePatches()) {
       did_some_patch_change |= updatePatch(*patch, ev);
     }
 
-    if (updateFirstImageBeforeTime(most_current_time_, current_image_it_)) // enter if new image found
+    // fork extension: in frame-free mode images are only kept for visualization (see processImage)
+    if (!frame_free_ && updateFirstImageBeforeTime(most_current_time_, current_image_it_)) // enter if new image found
     {
       onNewImageReceived();
 
@@ -175,6 +179,16 @@ std::vector<x::MatchList> x::AsyncFeatureTracker::processEvents(const EventArray
 void x::AsyncFeatureTracker::processImage(double timestamp, const TiledImage &current_img) {
   // tiling not implemented
   assert(current_img.getNTilesH() == 1 && current_img.getNTilesW() == 1);
+
+  if (frame_free_) {
+    // fork extension: frames are not used for detection, keep only the latest one for visualization
+    images_.clear();
+    images_.insert(std::make_pair(timestamp, current_img.clone()));
+    current_image_it_ = images_.begin();
+    got_first_image_ = true;
+    return;
+  }
+
   images_.insert(std::make_pair(timestamp, current_img.clone()));
 
   if (!got_first_image_) {

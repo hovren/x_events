@@ -1,0 +1,2 @@
+find_library(GFLAGS_SHIM_LIB gflags REQUIRED)
+list(APPEND gflags_catkin_LIBRARIES ${GFLAGS_SHIM_LIB})

@@ -50,6 +50,8 @@ namespace x {
       // reset feature after it has been lost
       lost_ = false;
       initialized_ = false;
+      haste_running_ = false;
+      t_haste_init_ = -1.0;
       hypothesis_tracker_.reset();
 
       resetTrack(t, init_center);
@@ -69,6 +71,12 @@ namespace x {
 
     bool lost_;
     bool initialized_;
+
+    // fork extension: true once the HypothesisPatchTracker has produced its first state (i.e. HASTE has built its
+    // template from kEventWindowSize in-patch events), false while it is still collecting events after the seed.
+    // Note: initialized_ (above) refers to the KLT bootstrapping from frames, not to HASTE's own initialization.
+    bool haste_running_ = false;
+    double t_haste_init_ = -1.0;  // HASTE state time of the first state event
 
     /**
      * Nomenclature of HASTE is not compatible with the one we use in X. A tracker indeed tracks just a single patch in

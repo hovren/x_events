@@ -45,11 +45,18 @@ namespace x {
     explicit EventsPerformanceLogger(const fs::path & path)
       : events_csv(path / "events.csv", {"ts_start", "ts_stop"})
       , event_tracks_csv(path / "event_tracks.csv", {"id", "t", "center_x", "center_y"})
-      , event_tracks_interpolation_csv(path / "event_tracks_interpolation.csv", {"id", "interpolated_t", "interpolated_x_dist", "interpolated_y_dist"}) {}
+      , event_tracks_interpolation_csv(path / "event_tracks_interpolation.csv", {"id", "interpolated_t", "interpolated_x_dist", "interpolated_y_dist"})
+      , haste_detections_csv(path / "haste_detections.csv", {"t_end", "n_window_events", "n_requested", "n_detected", "wall_time_ms"})
+      , haste_feature_events_csv(path / "haste_feature_events.csv", {"type", "id", "t", "t_seed", "x", "y", "dt"}) {}
 
     EventsCsv events_csv;
     EventTracksCSV event_tracks_csv;
     EventTracksInterpolation  event_tracks_interpolation_csv;
+    // fork extension: event-based detection logging (only written by the HASTE frontend)
+    CsvWriter<double, int, int, int, double> haste_detections_csv;
+    // type: "seed" (dt=0), "init" (first HASTE state; dt = t_init - t_seed, t = HASTE state time),
+    // "timeout" (dt = event time - t_seed), "lost" (dt = track duration since HASTE init)
+    CsvWriter<std::string, int, double, double, double, double, double> haste_feature_events_csv;
   };
 
   typedef std::shared_ptr<EventsPerformanceLogger> EventsPerformanceLoggerPtr;

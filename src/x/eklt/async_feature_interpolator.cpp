@@ -124,7 +124,9 @@ x::MatchList x::AsyncFeatureInterpolator::getMatchListFromPatches(const std::vec
 
   for (auto& p : active_patches) {
     auto new_pos = interpolatePatchToTime(p, interpolation_time);
-    event_perf_logger_->event_tracks_interpolation_csv.addRow(p->getId(), interpolation_time, new_pos.getXDist(), new_pos.getYDist());
+    // fork fix: the logger is optional (nullptr when the VIO is used as a library without loggers)
+    if (event_perf_logger_)
+      event_perf_logger_->event_tracks_interpolation_csv.addRow(p->getId(), interpolation_time, new_pos.getXDist(), new_pos.getYDist());
 
     Match m;
     m.current = new_pos;
