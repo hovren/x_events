@@ -175,6 +175,17 @@ Pitfalls:
 - **Toy example:** `examples/centroid_patch_tracker.h` is a minimal tracker that shows the plumbing. It is not
   usable for VIO (277 % MPE).
 
+### Multi-track tracker (one object holding all tracks)
+
+If the replacement HASTE keeps one internal list of active tracks instead of one object per seed, the per-patch
+`EventPatchTracker` interface does not fit. **`MULTI_TRACK_TRACKER.md`** has the plan for that change, which is
+not implemented yet. It covers:
+- a new `EventTrackManager` interface;
+- a virtual `updatePatches` hook in `AsyncFeatureTracker`;
+- the `HasteTracker` changes: seeding, discarding, timeouts and track-id mapping;
+- the ordering details needed to reproduce today's results;
+- a bit-identity verification plan.
+
 ## 5. Parameters (all optional; defaults keep stock behaviour)
 
 Set in yaml next to the x_evaluate params (see `tools/haste_event_detection/overrides_event_detection.yaml`):

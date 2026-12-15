@@ -10,6 +10,7 @@ detector. All stock behaviour is unchanged unless the new parameters are set.
 
 Integration notes for plugging in your own detector and tracker (architecture, contracts, pitfalls, commands,
 baselines, verification checklist): [`INTEGRATION.md`](INTEGRATION.md).
+Plan for a HASTE variant that keeps all tracks in one object: [`MULTI_TRACK_TRACKER.md`](MULTI_TRACK_TRACKER.md).
 
 ## Changes
 
