@@ -34,7 +34,8 @@ void HasteTracker::setParams(const Params &params) {
   setAsyncFrontendParams(params.haste_async_frontend_params);
 
   // fork extension: event-based detection implies frame-free mode
-  setFrameFree(params.haste_event_detection, params.img_width, params.img_height);
+  setFrameFree(params.haste_event_detection, params.img_width, params.img_height, params.n_tiles_h, params.n_tiles_w,
+               params.max_feat_per_tile);
   if (params.haste_event_detection && !detector_injected_)  // keep a detector injected by the user
     detector_ = makeEventFeatureDetector(params);
 }
@@ -107,7 +108,7 @@ void HasteTracker::onPostEvent() {
   // cheap checks first: full window available, rate limit, enough events, free slots
   if (t - first_event_t_ < params_.haste_det_window_s)
     return;
-  if (t - last_detection_t_ < params_.haste_det_min_interval_s)
+  if (has_detection_ && t - last_detection_t_ < params_.haste_det_min_interval_s)
     return;
   if (static_cast<int>(det_window_.size()) < params_.haste_det_min_events)
     return;
@@ -146,6 +147,7 @@ void HasteTracker::detectAndSeedFeatures(double t_end) {
   }
 
   last_detection_t_ = t_end;
+  has_detection_ = true;
   ++det_stats_.detections;
   det_stats_.seeded += n_seeded;
 

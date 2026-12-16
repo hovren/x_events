@@ -51,7 +51,8 @@ namespace {
   struct Args {
     std::string params, data, output, frontend = "HASTE", patch_tracker = "haste";
     double time_offset = 0.0, event_packet_s = 0.035;
-    double from = -std::numeric_limits<double>::infinity(), to = std::numeric_limits<double>::infinity();
+    // finite sentinels: the examples may be compiled with x's -ffinite-math-only flags
+    double from = std::numeric_limits<double>::lowest(), to = std::numeric_limits<double>::max();
     bool event_logs = false;
   };
 
@@ -206,7 +207,7 @@ namespace {
     unsigned imu_seq = 0;
     bool filter_initialized = false;
     size_t n_imu = 0, n_img = 0, n_ev = 0;
-    const double inf = std::numeric_limits<double>::infinity();
+    const double inf = std::numeric_limits<double>::max();  // "no more messages" (finite, see Args)
 
     while (true) {
       const double t_imu = i_imu < imu.size() ? imu[i_imu][0] + a.time_offset : inf;

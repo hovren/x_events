@@ -1,6 +1,6 @@
 # Plan: one multi-track HASTE instead of one tracker object per seed
 
-**Status: not implemented.** This is a plan for later. Line numbers refer to commit `55fdb42` on
+**Status: implemented on branch `claude/multi-track-haste`; see `MULTI_TRACK_TRACKER.md` there for what was built and how it differs from this plan.** Original plan: Line numbers refer to commit `55fdb42` on
 `claude/event-detector-haste`; function names are given so they can be found if lines drift. Read `INTEGRATION.md`
 first for the overall architecture.
 

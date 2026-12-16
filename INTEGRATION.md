@@ -142,8 +142,9 @@ Contract summary:
   sensor. The tracker must reject out-of-patch events itself and return `kOutOfRange` for them.
 - **Initializing:** return `kInitializing` while the template is being built. The vendored HASTE needs
   `kEventWindowSize` = **97** in-patch events (1 + 2·⌊0.1·31²/2⌋; `include/x/haste/tracking/hypothesis_tracker.hpp`
-  lines 38–43). An earlier README note said 193; that comes from the commented-out 0.2 factor in upstream
-  `types.hpp` and is wrong for this code.
+  lines 38–43). Upstream HASTE uses 193: `kTextureFactor` = 0.2 in github.com/ialzugaray/haste 955c80a,
+  `include/haste/tracking/hypothesis_tracker.hpp` line 38. An earlier version of these notes attributed 193 to a
+  commented-out `types.hpp`; that was wrong.
 - **First state:** the first `kState` marks initialization. Its `t()` is the init time used for the latency
   statistics; vendored HASTE uses the time of the middle event of its window.
 - **Later updates:** return `kState` whenever `t/x/y/theta` change, and `kRegular` for an event used without a
@@ -329,4 +330,9 @@ UZH-FPV outdoor_forward_1:
   −conj(quat(R_cam_imu)), i.e. the rotation of T_imu_cam. The initial attitude is the raw GT quaternion; a
   gravity-corrected attitude (a 15.7° change) made every frontend diverge.
 - **Frame-free mode:** images are still accepted when `haste_event_detection` is on. Only the latest one is kept,
-  for visualization, and `getCurrentImage()` returns a blank image if none has arrived.
+  for visualization. `getCurrentImage()` returns a blank image if none has arrived, with the tiling from `Params`.
+  Before a fix, its tile sizes were uninitialized, and `TiledImage::setTileForFeature`
+  (`src/x/vision/tiled_image.cpp` lines 179–185) could loop forever in runs that feed no images at all.
+- **Compiler flags:** libx is compiled with `-ffinite-math-only`; do not use NaN or infinity as sentinels in code
+  compiled with these flags.
+- **Multi-track trackers:** use branch `claude/multi-track-haste` (see `MULTI_TRACK_TRACKER.md` there).

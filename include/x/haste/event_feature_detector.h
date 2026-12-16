@@ -6,7 +6,8 @@
 // timestamps. HASTE then builds its template itself from the events *after* the seed timestamp ("non-centred",
 // future-only initialization: the seed timestamp is the reference time of the new HypothesisPatchTracker, and it
 // initializes after kEventWindowSize = 97 in-patch events (= 1 + 2*floor(kTextureFactor*31*31/2), kTextureFactor = 0.1,
-// x/haste/tracking/hypothesis_tracker.hpp lines 38-43; upstream HASTE's commented-out types.hpp uses 0.2 -> 193), see
+// x/haste/tracking/hypothesis_tracker.hpp lines 38-43 of the vendored copy; upstream HASTE uses 0.2 -> 193, see
+// github.com/ialzugaray/haste 955c80a include/haste/tracking/hypothesis_tracker.hpp line 38), see
 // HypothesisPatchTracker::pushEvent / initializeTracker in x/haste/tracking/hypothesis_tracker_impl.hpp).
 //
 // To plug in your own detector: derive from EventFeatureDetector, implement detect(), and add it to

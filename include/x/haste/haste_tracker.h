@@ -149,7 +149,8 @@ namespace x {
     EventPatchTrackerFactory patch_tracker_factory_;
     std::deque<Event> det_window_;
     double first_event_t_ = -1.0;
-    double last_detection_t_ = -std::numeric_limits<double>::infinity();
+    double last_detection_t_ = 0.0;
+    bool has_detection_ = false;  // a flag, not -inf: libx is compiled with -ffinite-math-only
     struct {
       long detections = 0, seeded = 0, initialized = 0, timeouts = 0, lost_running = 0;
       double sum_init_latency = 0.0;

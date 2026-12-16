@@ -21,7 +21,7 @@ Plan for a HASTE variant that keeps all tracks in one object: [`MULTI_TRACK_TRAC
 | 3 | **Slot pool on the first event**: `haste_max_corners` patches are created, all marked lost. The pool is never resized, because `discardPatch()` stores indices derived from addresses. | `HasteTracker::onEvent`, `src/x/haste/haste_tracker.cpp` |
 | 4 | **Detection window buffer**: a `std::deque<Event>` of the last `haste_det_window_s` seconds (default 0.05). | `HasteTracker::onEvent` |
 | 5 | **Refill trigger** in `onPostEvent()`. Uses the stock rule `#lost > haste_max_corners - haste_min_corners` (as in `HasteTracker::onNewImageReceived`), and additionally requires a full window, a rate limit (`haste_det_min_interval_s`) and a minimum event count (`haste_det_min_events`). | `HasteTracker::onPostEvent`, `needsNewFeatures` |
-| 6 | **New features**: for each detection `f`, a lost slot gets `patch.reset(f.pt, f.t)` and `createHypothesisTracker(f.t, f.pt.x, f.pt.y, 0)`. HASTE then initializes from the next `kEventWindowSize` = 97 in-patch events with `ts >= f.t`. The constant is 1 + 2·⌊`kTextureFactor`·31²/2⌋ with `kTextureFactor` = 0.1 (`x/haste/tracking/hypothesis_tracker.hpp`, lines 38–43; guarded by a `static_assert`). See also `HypothesisPatchTracker::pushEvent`/`initializeTracker` in `x/haste/tracking/hypothesis_tracker_impl.hpp`. An earlier version of this README said 193, which is the value for `kTextureFactor` = 0.2 in HASTE's commented-out `types.hpp`. | `HasteTracker::detectAndSeedFeatures` |
+| 6 | **New features**: for each detection `f`, a lost slot gets `patch.reset(f.pt, f.t)` and `createHypothesisTracker(f.t, f.pt.x, f.pt.y, 0)`. HASTE then initializes from the next `kEventWindowSize` = 97 in-patch events with `ts >= f.t`. The constant is 1 + 2·⌊`kTextureFactor`·31²/2⌋ with `kTextureFactor` = 0.1 (`x/haste/tracking/hypothesis_tracker.hpp`, lines 38–43; guarded by a `static_assert`). See also `HypothesisPatchTracker::pushEvent`/`initializeTracker` in `x/haste/tracking/hypothesis_tracker_impl.hpp`. **Correction:** an earlier version of this README said 193 and attributed it to a commented-out `types.hpp`. In fact 193 is the window of *upstream* HASTE, which uses `kTextureFactor` = 0.2 in its live code (github.com/ialzugaray/haste, commit 955c80a, `include/haste/tracking/hypothesis_tracker.hpp`, line 38). The vendored copy is a JPL-modified HASTE with 0.1 (and `Scalar = double` instead of `float`). | `HasteTracker::detectAndSeedFeatures` |
 | 7 | **"Fix A"** (`haste_fix_init_track`): `HastePatch::haste_running_` marks whether HASTE has produced a state. On the first `kStateEvent` the track is *reset* to the HASTE state instead of appended to. Without this, `(t_seed, seed) → (t_init, seed)` forms a stationary segment, and the interpolator (`AsyncFeatureInterpolator`, needs ≥ 2 track points) turns it into a zero-flow measurement. Applies to frame-based seeding too. | `include/x/haste/haste_patch.h`, `HasteTracker::updatePatch` |
 | 8 | **Initialization timeout** (`haste_init_timeout_s`): a seed that HASTE has not initialized within this time is discarded and its slot freed. | `HasteTracker::updatePatch` |
 | 9 | **Logging**: `haste_detections.csv` (one row per detection) and `haste_feature_events.csv` (`seed` / `init` with seed→init latency / `timeout` / `lost` with track lifetime) in the output folder, plus a one-line summary on exit. | `include/x/eklt/types.h` (`EventsPerformanceLogger`) |
@@ -34,6 +34,14 @@ Plan for a HASTE variant that keeps all tracks in one object: [`MULTI_TRACK_TRAC
 Outlier removal (`haste_enable_outlier_removal: true`) and `haste_bootstrap_from_frames: false` are set in
 `tools/haste_event_detection/overrides_event_detection.yaml`. Fix A and the timeout only act when
 `haste_bootstrap_from_frames` is false.
+
+Bug fix in the fork's own frame-free mode (row 2): without any frame, `getCurrentImage()` returned a `TiledImage` with
+uninitialized tile sizes, and `TrackManager::manageTracks` → `TiledImage::setTileForFeature`
+(`src/x/vision/tiled_image.cpp`, lines 179–185) could loop forever. The blank image now gets the tiling from `Params`.
+This only hit runs that feed no images at all; the rosbag and text-driver results are unchanged.
+
+The multi-track tracker interface (one object holding all tracks), a build option without the original HASTE, and
+the option to wrap an unmodified upstream HASTE are on branch `claude/multi-track-haste`.
 
 Bug fix in stock code: `AsyncFeatureInterpolator::getMatchListFromPatches` wrote to the events performance logger
 without a null check. It crashed whenever the VIO was constructed without loggers, which is the normal case when x is
@@ -308,7 +316,7 @@ Things to know when bringing **your own copy of HASTE**:
 ## References
 
 - F. Mahlknecht, D. Gehrig, J. Nash, F. M. Rockenbauer, B. Morrell, J. Delaune, D. Scaramuzza, "Exploring Event Camera-based Odometry for Planetary Robots", *IEEE RA-L* 7(4):8651–8658, 2022, doi:10.1109/LRA.2022.3187826 (arXiv:2204.05880). HASTE-VIO/EKLT-VIO/KLT-VIO on the Event-Camera Dataset: Table II.
-- I. Alzugaray, M. Chli, "HASTE: multi-Hypothesis Asynchronous Speeded-up Tracking of Events", *BMVC* 2020. Code vendored in `include/x/haste/`. Template/initialization constants are cited from the vendored code (`kEventWindowSize` = 97, `kPatchSize` = 31, `include/x/haste/tracking/hypothesis_tracker.hpp`); page numbers in the paper were not checked.
+- I. Alzugaray, M. Chli, "HASTE: multi-Hypothesis Asynchronous Speeded-up Tracking of Events", *BMVC* 2020. Code: github.com/ialzugaray/haste (MIT licence), a JPL-modified copy vendored in `include/x/haste/`. Template/initialization constants are cited from the code: vendored `kEventWindowSize` = 97, `kPatchSize` = 31 (`include/x/haste/tracking/hypothesis_tracker.hpp`, lines 38–43); upstream (commit 955c80a) `kEventWindowSize` = 193 (`include/haste/tracking/hypothesis_tracker.hpp`, line 38: `kTextureFactor` = 0.2). Page numbers in the paper were not checked.
 - E. Mueggler, C. Bartolozzi, D. Scaramuzza, "Fast Event-based Corner Detection", *BMVC* 2017. SAE: Sec. 2, Eq. (2), p. 4. Corner test: Sec. 2, p. 5, Fig. 3. Code: github.com/uzh-rpg/rpg_corner_events.
 - E. Mueggler, H. Rebecq, G. Gallego, T. Delbruck, D. Scaramuzza, "The Event-Camera Dataset and Simulator", *IJRR* 36(2):142–149, 2017 (Shapes/Boxes 6DOF).
 - J. Delmerico, T. Cieslewski, H. Rebecq, M. Faessler, D. Scaramuzza, "Are We Ready for Autonomous Drone Racing? The UZH-FPV Drone Racing Dataset", *ICRA* 2019 (outdoor_forward_1, DAVIS346).

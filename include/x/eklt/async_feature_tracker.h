@@ -42,11 +42,18 @@ namespace x {
      * Fork extension: frame-free mode. If enabled, processEvents() does not wait for a first image, onInit() is never
      * called and images passed to processImage() are only kept (latest one) for visualization.
      * @param width,height image size, used to return a blank image from getCurrentImage() when no image is present
+     * @param n_tiles_h,n_tiles_w,max_feat_per_tile tiling of that blank image (as Params::n_tiles_h, ...). The tiling
+     *        must be set: TrackManager::manageTracks calls TiledImage::setTileForFeature on it, which loops forever
+     *        for a zero tile size.
      */
-    void setFrameFree(bool frame_free, int width, int height) {
+    void setFrameFree(bool frame_free, int width, int height, int n_tiles_h = 1, int n_tiles_w = 1,
+                      int max_feat_per_tile = 1) {
       frame_free_ = frame_free;
       img_width_ = width;
       img_height_ = height;
+      n_tiles_h_ = n_tiles_h;
+      n_tiles_w_ = n_tiles_w;
+      max_feat_per_tile_ = max_feat_per_tile;
     }
 
     void setAsyncFrontendParams(const AsyncFrontendParams& async_frontend_params);
@@ -71,8 +78,10 @@ namespace x {
                          const ImageBuffer::iterator &image_it, int patch_size);
 
     TiledImage getCurrentImage() {
-      if (images_.empty() || !got_first_image_)  // frame-free mode without images
-        return TiledImage(cv::Mat::zeros(img_height_, img_width_, CV_8UC1));
+      if (images_.empty() || !got_first_image_)  // frame-free mode without images: blank image with valid tiling
+        return TiledImage(cv::Mat::zeros(img_height_, img_width_, CV_8UC1), most_current_time_, 0,
+                          static_cast<unsigned>(n_tiles_h_), static_cast<unsigned>(n_tiles_w_),
+                          static_cast<unsigned>(max_feat_per_tile_));
       return current_image_it_->second;
     }
 
@@ -92,6 +101,9 @@ namespace x {
     bool frame_free_ = false;
     int img_width_ = 0;
     int img_height_ = 0;
+    int n_tiles_h_ = 1;
+    int n_tiles_w_ = 1;
+    int max_feat_per_tile_ = 1;
 
 
   private:
