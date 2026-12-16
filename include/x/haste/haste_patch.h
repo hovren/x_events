@@ -9,8 +9,6 @@
 #include <x/eklt/async_patch.h>
 
 #include <utility>
-#include <x/haste/types.h>
-#include <x/haste/event_patch_tracker.h>
 
 
 namespace x {
@@ -53,7 +51,6 @@ namespace x {
       initialized_ = false;
       haste_running_ = false;
       t_haste_init_ = -1.0;
-      hypothesis_tracker_.reset();
 
       resetTrack(t, init_center);
 
@@ -79,12 +76,8 @@ namespace x {
     bool haste_running_ = false;
     double t_haste_init_ = -1.0;  // HASTE state time of the first state event
 
-    /**
-     * Nomenclature of HASTE is not compatible with the one we use in X. A tracker indeed tracks just a single patch in
-     * HASTE --> our HastePatch therefore owns one hypothesis_tracker.
-     * Fork extension: any EventPatchTracker (default: HasteEventPatchTracker wrapping a vendored HASTE tracker).
-     */
-    x::EventPatchTrackerPtr hypothesis_tracker_;
+    // Fork extension: the patch no longer owns a tracker object. HasteTracker drives one x::EventTrackManager for all
+    // patches (include/x/haste/event_track_manager.h); the track id there is getId().
   };
 
 }

@@ -1,8 +1,40 @@
-# Plan: one multi-track HASTE instead of one tracker object per seed
+# Multi-track HASTE tracker: design notes
 
-**Status: not implemented.** This is a plan for later. Line numbers refer to commit `55fdb42` on
-`claude/event-detector-haste`; function names are given so they can be found if lines drift. Read `INTEGRATION.md`
-first for the overall architecture.
+**Status: implemented on branch `claude/multi-track-haste`** (on top of `claude/event-detector-haste` 843c232). The
+plan below was written first and is kept as design notes. Section 0 lists what was built and where it differs from
+the plan. Usage and contracts are in `README.md` ("Replacing the HASTE tracker") and `INTEGRATION.md` (section 4).
+
+## 0. Implementation summary
+
+| plan item | implemented as |
+|---|---|
+| 3.1 interface | `include/x/haste/event_track_manager.h`: `EventTrackManager` with `addTrack`/`removeTrack`/`pushEvent`. It got its own `TrackUpdateType { kRegular, kState, kLost }` instead of reusing `EventPatchTracker::Update`, because `kOutOfRange`/`kInitializing` are never reported. Optional `supportsFrameBootstrap`/`bootstrapTrack` and `name` were added |
+| 3.2 hook | `virtual bool AsyncFeatureTracker::updatePatches(const Event&)`; the default is the upstream loop |
+| 3.3 HasteTracker | `HasteTracker` **always** uses a manager; the per-patch code path is gone. `setTrackManager`, `setPatchTrackerFactory` (wraps in `PerPatchTrackManager`), `startTrack`/`stopTrack`/`applyUpdate`/`updatePatches`, `track_slot_` (id → slot). The default manager is created lazily on the first track, after the user had the chance to inject one |
+| 3.3.4 timeout | min-heap `init_deadlines_` of (seed time, id) instead of a loop over all slots |
+| 3.3.7 frame seeding | supported: `onInit` and `resetPatches` call `startTrack` |
+| 3.4 ordering | timeouts and updates are applied **sorted by slot**. The plan said the order does not matter; it does, because discards fill `lost_indices_`, which decides the slots of the next seeds and thereby the order of the EKF matches. Timed-out tracks are removed from the manager before the event is pushed, as the stock loop never gave them that event |
+| reference-time guard | implemented inside the managers (per-track reference time). This matters: with frame seeding, the text driver feeds events from before the first image, and the stock guard skipped those for patches seeded at the image time |
+| KLT bootstrapping | the template construction moved into the HASTE wrapper (`bootstrapTrack`), because it needs HASTE internals. HasteTracker keeps the KLT step and passes the gradient as a callback |
+| 5. reference manager | the default `HasteTrackManager` itself (`src/x/haste/haste_track_manager.cpp`) plus `x::makeHastePatchTracker` + `PerPatchTrackManager` (`--tracker haste-per-patch`) |
+| (new) build without HASTE | `-DX_WITH_ORIGINAL_HASTE=OFF`: the wrapper TU is not compiled and no HASTE headers are installed; `X_WITH_ORIGINAL_HASTE=0/1` is exported |
+| (new) upstream HASTE | `-DX_ORIGINAL_HASTE_SOURCE=upstream -DX_HASTE_UPSTREAM_DIR=...`: the same wrapper around an unmodified github.com/ialzugaray/haste (955c80a); float timestamps are rebased |
+| (new) toy multi-track example | `examples/grid_centroid_track_manager.h` (`--tracker grid-centroid`) |
+
+Verification (all `pose.csv` compared with `cmp`):
+- **Text driver, Shapes, against the per-patch implementation (843c232):** bit-identical for
+  - frame seeds (MPE 1.21 %);
+  - eFAST event seeds (MPE 1.16 %), where `event_tracks.csv` and `haste_feature_events.csv` are identical too;
+  - `haste-per-patch`, in both seeding modes;
+  - `haste_bootstrap_from_frames: true`.
+- **Toy trackers:** `grid-centroid` == `centroid`, also in a build without the original HASTE.
+- **Rosbag:** see the README.
+- **Upstream HASTE** (Shapes, text driver): MPE 1.44 % with frame seeds, 1.55 % with event seeds.
+
+Two bugs were found and fixed along the way:
+- **Frame-free blank image:** it had uninitialized tile sizes, which made `TiledImage::setTileForFeature` loop
+  forever when no image was ever fed (README changes table, row 17).
+- **Upstream time rebasing:** it used a NaN sentinel, which `-ffinite-math-only` broke.
 
 ## 1. Goal
 

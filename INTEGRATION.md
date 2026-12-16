@@ -4,7 +4,12 @@ This file is for whoever plugs the user's own **event-based feature detector** a
 version into this fork. The user-facing summary and results are at the top of `README.md`; this file has the
 implementation details, exact plug-in points, pitfalls, commands and baselines.
 
-Branch: `claude/event-detector-haste` on `github.com/hovren/x_events` (fork of `jpl-x/x_events`, based on `fe2facf`).
+Branches on `github.com/hovren/x_events` (fork of `jpl-x/x_events`, based on `fe2facf`):
+- `claude/event-detector-haste`: event-based detection, library build, per-seed tracker interface.
+- **`claude/multi-track-haste`** (this file's version): on top of that, the **multi-track tracker interface**.
+  HasteTracker drives one `EventTrackManager`, the original HASTE is behind a thin wrapper, and libx can be built
+  without it (`X_WITH_ORIGINAL_HASTE=OFF`). **Use this branch for integrating your own (multi-track) HASTE.**
+
 Never push to `upstream` (`jpl-x/x_events`).
 
 ## 1. What the user's pipeline needs (requirements this fork implements)
@@ -23,12 +28,14 @@ HASTEVIO (include/x/haste/haste_vio.h, src/x/haste/haste_vio.cpp)
  ├─ processImu / processImageMeasurement / processEventsMeasurement   (EKF propagation, image buffering, events)
  └─ HasteTracker haste_tracker_  (include/x/haste/haste_tracker.h, src/x/haste/haste_tracker.cpp)
      ├─ derives from AsyncFeatureTracker (src/x/eklt/async_feature_tracker.cpp): per-event loop
-     │     for each event: onEvent(e) → updatePatch(p, e) for every patch → onPostEvent()
+     │     for each event: onEvent(e) → updatePatches(e) → EKF match lists → onPostEvent()
      ├─ patches_: fixed pool of haste_max_corners HastePatch slots (include/x/haste/haste_patch.h);
      │     lost_indices_ = free slots. The pool must never be resized (discardPatch computes indices from addresses).
+     │     A patch's id (getId()) is its track id: track_slot_ maps id → slot.
      ├─ detector_: EventFeatureDetector (include/x/haste/event_feature_detector.h)      ← user's detector goes here
-     └─ each HastePatch owns hypothesis_tracker_: EventPatchTracker
-           (include/x/haste/event_patch_tracker.h)                                       ← user's HASTE goes here
+     └─ track_manager_: ONE EventTrackManager for all tracks
+           (include/x/haste/event_track_manager.h)                                       ← user's HASTE goes here
+           default: original HASTE via makeHasteTrackManager (src/x/haste/haste_track_manager.cpp)
  EKF updates: AsyncFeatureInterpolator (src/x/eklt/async_feature_interpolator.cpp) interpolates the asynchronous
  tracks to the EKF update times (Mahlknecht et al. 2022, Sec. III-C); x_evaluate's HASTE params use
  haste_ekf_feature_interpolation: nearest-neighbor.
@@ -51,19 +58,23 @@ Event-detection flow in `src/x/haste/haste_tracker.cpp` (function names, since l
 4. `HasteTracker::detectAndSeedFeatures`:
    - It calls `detector_->detect(det_window_, t_end, active_centres, max_n = #free slots,
      haste_detection_min_distance, border = (haste_patch_size−1)/2)`.
-   - For each returned feature: `patch.reset(f.pt, f.t)` and
-     `patch.hypothesis_tracker_ = createHypothesisTracker(f.t, x, y, 0)`.
+   - For each returned feature: `patch.reset(f.pt, f.t)` (new patch id), then `startTrack(slot)`, which calls
+     `track_manager_->addTrack(id, f.t, x, y, 0)`. The default tracker is created there on first use.
    - It logs a "seed" row.
-5. `HasteTracker::updatePatch`:
-   - Init timeout: if `haste_init_timeout_s > 0` and the patch has not initialized within that time after the seed,
-     the patch is discarded and a "timeout" row is logged.
-   - It calls `pushEvent(e)` and switches on the result:
-     - `kOutOfRange` / `kInitializing`: ignore.
-     - `kRegular`: `confirmLastPosition(t())`.
-     - `kState`: `updateCenter(t(), (x(), y()))`.
+5. `HasteTracker::updatePatches(e)`, once per event:
+   - **Init timeouts:** `init_deadlines_` is a min-heap of `(seed time, id)`. A seed that has not initialized
+     within `haste_init_timeout_s` is removed from the tracker *before* the event is pushed and discarded below.
+   - **Tracking:** `track_manager_->pushEvent(e, updates_)`.
+   - **Applying, in slot order:** the timeouts and updates are sorted by slot and applied (`applyUpdate`), as the
+     upstream per-patch loop did. This keeps `lost_indices_`, and thereby seeding and EKF match order, identical.
+     `applyUpdate` does:
+     - `kRegular`: `confirmLastPosition(t)`;
+     - `kState`: `updateCenter(t, (x, y))`;
+     - `kLost`: `discardPatch`.
    - The first `kState` marks the patch as initialized (`haste_running_`, `t_haste_init_`) and logs an "init" row.
      With `haste_fix_init_track` (Fix A, off by default), the track restarts at the init point.
-6. `HasteTracker::discardPatch` frees the slot and logs a "lost" row if the patch had initialized.
+6. `HasteTracker::discardPatch` calls `stopTrack` (`removeTrack(id)`), frees the slot, and logs a "lost" row if the
+   patch had initialized. It is used for every discard: out of view, EKF outlier, timeout and `kLost`.
 7. The destructor prints a `[HASTE] detections: …, seeded: …, HASTE-initialized: …, mean seed->init latency: …`
    summary line.
 
@@ -117,74 +128,91 @@ corner events of the last `haste_efast_window_s` = 10 ms, then reports them all 
 
 ## 4. Replacing the HASTE tracker
 
-Interface (`include/x/haste/event_patch_tracker.h`; read the contract comment at its top):
+HasteTracker drives **one** `x::EventTrackManager` (`include/x/haste/event_track_manager.h`; read the contract
+comment at its top):
+(design notes and how the implementation was verified: `MULTI_TRACK_TRACKER.md`)
 
 ```cpp
-class EventPatchTracker {
+enum class TrackUpdateType { kRegular, kState, kLost };
+struct TrackUpdate { int id; TrackUpdateType type; double t, x, y, theta; };
+class EventTrackManager {
  public:
-  enum class Update { kOutOfRange, kInitializing, kRegular, kState };
-  virtual Update pushEvent(const Event &e) = 0;
-  virtual double t() const = 0; virtual double x() const = 0; virtual double y() const = 0;
-  virtual double theta() const { return 0.0; }
+  virtual void addTrack(int id, double t, double x, double y, double theta) = 0;
+  virtual void removeTrack(int id) = 0;                                  // idempotent
+  virtual void pushEvent(const Event &e, std::vector<TrackUpdate> &updates) = 0;
+  virtual bool supportsFrameBootstrap() const { return false; }         // optional (KLT template bootstrapping)
+  virtual void bootstrapTrack(int id, double t, double x, double y, double flow_angle, double flow_magnitude,
+                              const GradientSampler &gradient);          // throws by default
+  virtual std::string name() const;
 };
-using EventPatchTrackerFactory =
-  std::function<EventPatchTrackerPtr(double t, double x, double y, double theta, const Params &)>;
 ```
 
-Install it with `vio.getHasteTracker().setPatchTrackerFactory(factory)` after `setUp`. The factory must not return
-nullptr, or `createHypothesisTracker` throws. The default is `x::makeHastePatchTracker`
-(`include/x/haste/haste_event_patch_tracker.h`), which selects the vendored tracker by `haste_tracker_type`
-(x_evaluate uses `haste-correlation-star`).
+There are three ways to install a tracker, all after `vio.setUp(params)` and before the first event or image:
+- **Your multi-track tracker:** `vio.getHasteTracker().setTrackManager(std::make_shared<MyTracker>(...))`. This is
+  what the user's multi-track HASTE should implement. `examples/grid_centroid_track_manager.h` is a complete
+  template: tracks in a hash map plus a uniform grid, so that an event is only matched against tracks in its own
+  and the adjacent cells.
+- **Per-seed objects:** `setPatchTrackerFactory(factory)` with an `x::EventPatchTracker`
+  (`include/x/haste/event_patch_tracker.h`). HasteTracker wraps it in an `x::PerPatchTrackManager`
+  (`include/x/haste/per_patch_track_manager.h`), which passes every event to every tracker.
+- **Default** (nothing installed): `x::makeHasteTrackManager(params)`, the original HASTE of type
+  `haste_tracker_type` (x_evaluate uses `haste-correlation-star`). It only exists with `X_WITH_ORIGINAL_HASTE=ON`.
+  Without it, the first seed throws with an explanation.
 
-Contract summary:
-- **Seed:** the tracker is constructed at the seed `(t = t_end, x, y, theta = 0)`.
-- **Events:** `pushEvent` gets every event with `ts ≥` the patch's current time, in time order, from the whole
-  sensor. The tracker must reject out-of-patch events itself and return `kOutOfRange` for them.
-- **Initializing:** return `kInitializing` while the template is being built. The vendored HASTE needs
-  `kEventWindowSize` = **97** in-patch events (1 + 2·⌊0.1·31²/2⌋; `include/x/haste/tracking/hypothesis_tracker.hpp`
-  lines 38–43). An earlier README note said 193; that comes from the commented-out 0.2 factor in upstream
-  `types.hpp` and is wrong for this code.
-- **First state:** the first `kState` marks initialization. Its `t()` is the init time used for the latency
-  statistics; vendored HASTE uses the time of the middle event of its window.
-- **Later updates:** return `kState` whenever `t/x/y/theta` change, and `kRegular` for an event used without a
-  state change.
-- **Time:** `t()` must never decrease.
-- **Discarding:** HasteTracker discards the patch (`shouldDiscard`) when it leaves the image or is marked as an
-  outlier. The tracker itself has no way to report loss. If you need one, add an `Update` value and handle it in
-  `updatePatch`. Returning `kOutOfRange` forever ties up the slot until the init timeout, and only if the patch
-  never initialized.
+Contract summary (details in the header):
+- **Ids:** `addTrack(id, t, x, y, theta)` comes at the seed, `t = t_end`. `id` is the patch id: unique and never
+  reused.
+- **Events:** `pushEvent` gets every event once, in time order, in distorted pixel coordinates. Report only the
+  tracks the event changed (`kState`) or used without a change (`kRegular`). Report nothing for ignored events or
+  while a template is being built. The order of the reported updates does not matter.
+- **Reference-time guard:** a track ignores events older than its reference time. That is the seed time, then the
+  `t` of its last reported update. This reproduces the stock `patch.getCurrentTime() > event.ts` check. It is
+  needed for exact equivalence when events arrive behind already processed images: with frame seeding, the text
+  driver feeds events from before the first image.
+- **Initializing:** the vendored HASTE needs `kEventWindowSize` = **97** in-patch events (1 + 2·⌊0.1·31²/2⌋;
+  `include/x/haste/tracking/hypothesis_tracker.hpp` lines 38–43). Upstream HASTE needs **193**: `kTextureFactor` =
+  0.2, `include/haste/tracking/hypothesis_tracker.hpp` line 38 at commit 955c80a. An earlier version of these notes
+  attributed 193 to a commented-out `types.hpp`; that was wrong.
+- **First state:** the first `kState` marks initialization. Its `t` is the init time for the latency statistics;
+  HASTE uses the time of the middle event of its window.
+- **Time:** `t` must never decrease for a given track.
+- **Loss:** report `kLost` to give up a track. HasteTracker then discards it and calls `removeTrack`. Do not call
+  back into HasteTracker from the manager.
+- **Removal timing:** `removeTrack` comes between `pushEvent` calls (never during one), for out-of-view tracks, EKF
+  outliers, init timeouts and `kLost`.
+
+The original HASTE behind the interface (`src/x/haste/haste_track_manager.cpp`, a thin wrapper; the HASTE code is
+not modified):
+- **`HasteTrackManager`:** `std::map<id, {HASTE tracker, reference time, awaiting_bootstrap}>`. It passes every
+  event to every track, with the same `pushEvent(ts, x, y)` call and enum mapping as the stock per-patch code.
+- **Template bootstrapping:** `bootstrapTrack` holds the template construction that used to be in
+  `HasteTracker::bootstrapFeatureKLT`, because it uses HASTE internals (`initializeTrackerWithTemplate`,
+  `event_window().middleEvent()`). HasteTracker keeps the KLT step and passes the image gradient as a
+  `GradientSampler`.
+- **`HastePatchTracker`:** one HASTE tracker as an `EventPatchTracker` (`x::makeHastePatchTracker`).
+- **Source switch:** with `-DX_ORIGINAL_HASTE_SOURCE=upstream -DX_HASTE_UPSTREAM_DIR=<checkout>` the same file
+  compiles against an unmodified upstream HASTE. It rebases timestamps, because upstream `Scalar` is `float`; see
+  upstream `hypothesis_tracker.hpp` lines 21–26. Upstream has no bootstrapping.
 
 Pitfalls:
-- **One translation unit:** the vendored HASTE headers (`include/x/haste/tracking/*.hpp`, `core/*.hpp`) define
-  non-inline functions. That is why `HasteEventPatchTracker` is implemented at the end of
-  `src/x/haste/haste_tracker.cpp`, with a `static_assert(kEventWindowSize == 97)` there. Including them in a
-  second `.cpp` of libx gives multiple-definition link errors.
-- **Same namespace:** the user's HASTE version with the same namespace and class names (`haste::…`), linked
-  together with libx, is an ODR violation (silent or a link error). Choose one:
-  1. **Own namespace** (e.g. `myhaste::`), wrapped in an `EventPatchTracker` subclass and installed via the
-     factory. This is the cleanest option and keeps the original selectable for A/B comparisons.
-  2. **Replace the vendored files** in `include/x/haste/tracking/` and `core/` in place, keeping the
-     `HypothesisPatchTracker` API that `HasteEventPatchTracker` and `makeHastePatchTracker` use: the
-     `pushEvent(t,x,y)` return enum, `t/x/y/theta`, and the class names in the switch. If the window constant
-     changes, update the `static_assert`.
-- **Frame bootstrapping:** `haste_bootstrap_from_frames: true` uses HASTE internals through
-  `dynamic_pointer_cast<HasteEventPatchTracker>` and **throws** with any other tracker. Keep it false, which is
-  required for event detection anyway.
+- **One translation unit:** the HASTE headers (`include/x/haste/{core,tracking}/*.hpp`) define non-inline functions,
+  so `haste_track_manager.cpp` is the only file of libx that includes them. A second including `.cpp` gives
+  multiple-definition link errors.
+- **Same namespace:** your HASTE version in the same namespace (`haste::…`) linked with a libx that contains the
+  original is an ODR violation. Either build libx with **`-DX_WITH_ORIGINAL_HASTE=OFF`** (no `haste::` symbols, no
+  HASTE headers installed; verified with `nm`), or put your version in its own namespace and keep the original for
+  A/B comparisons.
+- **Frame bootstrapping:** `haste_bootstrap_from_frames: true` throws unless the tracker supports it, which only the
+  vendored HASTE does. It must be false for event detection anyway.
 - **Patch size:** `haste_patch_size` (31) is only used by HasteTracker for the detection `border` (and in the
-  frame-based paths). The tracker decides its own patch size, so set `haste_patch_size` to match it.
-- **Toy example:** `examples/centroid_patch_tracker.h` is a minimal tracker that shows the plumbing. It is not
-  usable for VIO (277 % MPE).
-
-### Multi-track tracker (one object holding all tracks)
-
-If the replacement HASTE keeps one internal list of active tracks instead of one object per seed, the per-patch
-`EventPatchTracker` interface does not fit. **`MULTI_TRACK_TRACKER.md`** has the plan for that change, which is
-not implemented yet. It covers:
-- a new `EventTrackManager` interface;
-- a virtual `updatePatches` hook in `AsyncFeatureTracker`;
-- the `HasteTracker` changes: seeding, discarding, timeouts and track-id mapping;
-- the ordering details needed to reproduce today's results;
-- a bit-identity verification plan.
+  frame-based paths). Set it to your tracker's patch size.
+- **Toy trackers:** `examples/centroid_patch_tracker.h` (per seed) and `examples/grid_centroid_track_manager.h`
+  (multi-track) show the plumbing. They are not usable for VIO (277 % MPE).
+- **Compiler flags:** libx is compiled with `-O3 -funsafe-math-optimizations -ffinite-math-only`, which the examples
+  inherit when built in-tree.
+  - Don't use NaN or infinity as sentinels in tracker code compiled with these flags. `std::isfinite` is optimized
+    away, which broke the first version of the upstream time rebasing.
+  - Expect last-bit differences between a tracker compiled with and without them.
 
 ## 5. Parameters (all optional; defaults keep stock behaviour)
 
@@ -242,7 +270,8 @@ Notes:
 - **Time offset:** the ECD text timestamps are relative. `--time_offset` maps them to the bag epoch, so the bag
   initial states still apply.
 - **`run_dataset` options:**
-  - `--patch_tracker haste|haste-factory|centroid` selects the tracker. Add your own tracker and detector here.
+  - `--tracker haste|haste-per-patch|centroid|grid-centroid` selects the tracker (`--patch_tracker` is an alias).
+    Add your own tracker and detector here.
   - `--frontend HASTE|XVIO|EKLT`.
   - `--event_packet_s` (0.035, as in the ECD bags).
   - `--from`/`--to`.
@@ -285,7 +314,7 @@ ROS-free `run_dataset`, Shapes text data:
 |---|---|
 | xVIO | 1.31 |
 | HASTE stock | 1.21 |
-| `haste-factory` | 1.21 (bit-identical to stock) |
+| `haste-per-patch` | 1.21 (bit-identical to stock) |
 | eFAST seeds | 1.16 (9260 seeds, median latency 2.1 ms) |
 | centroid | 277 (diverges) |
 
@@ -304,8 +333,9 @@ UZH-FPV outdoor_forward_1:
 2. **Stock defaults unchanged:** with stock params (`haste_event_detection: false`), Shapes `pose.csv` and
    `event_tracks.csv` are bit-identical to `ROOT/results/shapes_stock_v3` (reference upstream run:
    `results/shapes_upstream`).
-3. **Factory path unchanged:** `run_dataset --patch_tracker haste-factory` is bit-identical to
-   `--patch_tracker haste` (compare `pose.csv` with `cmp`).
+3. **Tracker paths unchanged:** `run_dataset --tracker haste-per-patch` is bit-identical to `--tracker haste`
+   (compare `pose.csv` with `cmp`), and `--tracker grid-centroid` to `--tracker centroid`. Both pairs differ only
+   in how the tracking is organized: per seed vs. multi-track.
 4. **eFAST still reproduces:** eFAST event seeds still give Shapes ≈1.03 and Boxes ≈0.57 (bag). This checks
    that the integration did not break the default path.
 5. **Smoke test:** `haste_api_smoke_test` exits 0 and reports initialized seeds. Running it under ASan
@@ -329,4 +359,9 @@ UZH-FPV outdoor_forward_1:
   −conj(quat(R_cam_imu)), i.e. the rotation of T_imu_cam. The initial attitude is the raw GT quaternion; a
   gravity-corrected attitude (a 15.7° change) made every frontend diverge.
 - **Frame-free mode:** images are still accepted when `haste_event_detection` is on. Only the latest one is kept,
-  for visualization, and `getCurrentImage()` returns a blank image if none has arrived.
+  for visualization. `getCurrentImage()` returns a blank image if none has arrived; this image now gets the tiling
+  from `Params`.
+- **Bug fixed on this branch:** before, the blank image had uninitialized tile sizes, and
+  `TiledImage::setTileForFeature` (`src/x/vision/tiled_image.cpp` lines 179–185) could loop forever once the EKF
+  managed tracks. It only affected runs that feed no images at all. The synthetic smoke test with the toy trackers
+  hung on it; the rosbag and text runs always feed images and were not affected.

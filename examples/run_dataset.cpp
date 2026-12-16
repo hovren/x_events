@@ -13,7 +13,16 @@
 // Usage:
 //   run_dataset --params params.yaml --data DIR --output OUT [--frontend HASTE|XVIO|EKLT]
 //               [--time_offset S] [--event_packet_s 0.035] [--from T] [--to T]
-//               [--patch_tracker haste|haste-factory|centroid] [--event_logs]
+//               [--tracker haste|haste-per-patch|centroid|grid-centroid] [--event_logs]
+//
+// --tracker (HASTE frontend; --patch_tracker is an alias, haste-factory an alias of haste-per-patch):
+//   haste            default: the original HASTE behind the multi-track interface (x::makeHasteTrackManager)
+//   haste-per-patch  the same HASTE trackers as per-seed objects (x::makeHastePatchTracker + PerPatchTrackManager);
+//                    must reproduce `haste` bit-identically
+//   centroid         toy per-seed tracker (centroid_patch_tracker.h)
+//   grid-centroid    the same toy rule as a multi-track tracker with a spatial grid
+//                    (grid_centroid_track_manager.h); must reproduce `centroid` bit-identically
+// haste and haste-per-patch need libx built with X_WITH_ORIGINAL_HASTE=ON.
 //
 // Messages are processed in order of availability: IMU samples and images at their timestamp, event packets
 // (fixed duration --event_packet_s, as the 35 ms packets of the ECD rosbags) at the timestamp of their last event;
@@ -25,10 +34,13 @@
 #include <x/eklt/types.h>
 #include <x/eklt/eklt_vio.h>
 #include <x/haste/haste_vio.h>
-#include <x/haste/haste_event_patch_tracker.h>
+#if X_WITH_ORIGINAL_HASTE
+#include <x/haste/haste_track_manager.h>
+#endif
 #include <x/common/csv_writer.h>
 
 #include "centroid_patch_tracker.h"
+#include "grid_centroid_track_manager.h"
 
 #include <opencv2/imgcodecs.hpp>
 #include <yaml-cpp/yaml.h>
@@ -51,14 +63,15 @@ namespace {
   struct Args {
     std::string params, data, output, frontend = "HASTE", patch_tracker = "haste";
     double time_offset = 0.0, event_packet_s = 0.035;
-    double from = -std::numeric_limits<double>::infinity(), to = std::numeric_limits<double>::infinity();
+    // finite sentinels: the examples may be compiled with x's -ffinite-math-only flags
+    double from = std::numeric_limits<double>::lowest(), to = std::numeric_limits<double>::max();
     bool event_logs = false;
   };
 
   [[noreturn]] void usage(const char *argv0) {
     std::cerr << "usage: " << argv0 << " --params P.yaml --data DIR --output OUT [--frontend HASTE|XVIO|EKLT]"
               << " [--time_offset S] [--event_packet_s S] [--from T] [--to T]"
-              << " [--patch_tracker haste|haste-factory|centroid] [--event_logs]" << std::endl;
+              << " [--tracker haste|haste-per-patch|centroid|grid-centroid] [--event_logs]" << std::endl;
     std::exit(1);
   }
 
@@ -71,7 +84,7 @@ namespace {
       else if (k == "--data") a.data = next();
       else if (k == "--output") a.output = next();
       else if (k == "--frontend") a.frontend = next();
-      else if (k == "--patch_tracker") a.patch_tracker = next();
+      else if (k == "--tracker" || k == "--patch_tracker") a.patch_tracker = next();
       else if (k == "--time_offset") a.time_offset = std::stod(next());
       else if (k == "--event_packet_s") a.event_packet_s = std::stod(next());
       else if (k == "--from") a.from = std::stod(next());
@@ -177,20 +190,41 @@ namespace {
 
     vio.setUp(params);
 
-    // fork extension: replace the HASTE per-patch tracker
+    // fork extension: choose the tracker of the HASTE frontend (after setUp, before any measurement)
     if (auto *haste_vio = dynamic_cast<x::HASTEVIO *>(&vio)) {
-      if (a.patch_tracker == "haste-factory") {
-        // the default tracker, but created through the user-factory path (should reproduce "haste" exactly)
-        haste_vio->getHasteTracker().setPatchTrackerFactory(&x::makeHastePatchTracker);
-      } else if (a.patch_tracker == "centroid") {
-        haste_vio->getHasteTracker().setPatchTrackerFactory(
+      auto &tracker = haste_vio->getHasteTracker();
+      const std::string &k = a.patch_tracker;
+      if (k == "haste") {
+#if !X_WITH_ORIGINAL_HASTE
+        std::cerr << "libx was built without the original HASTE (X_WITH_ORIGINAL_HASTE=OFF): choose another --tracker"
+                  << std::endl;
+        return 1;
+#endif
+        // default tracker, nothing to do
+      } else if (k == "haste-per-patch" || k == "haste-factory") {
+#if X_WITH_ORIGINAL_HASTE
+        tracker.setPatchTrackerFactory(&x::makeHastePatchTracker);
+#else
+        std::cerr << "libx was built without the original HASTE (X_WITH_ORIGINAL_HASTE=OFF)" << std::endl;
+        return 1;
+#endif
+      } else if (k == "centroid") {
+        tracker.setPatchTrackerFactory(
           [](double t, double x, double y, double theta, const x::Params &) -> x::EventPatchTrackerPtr {
             return std::make_shared<CentroidPatchTracker>(t, x, y, theta);
           });
-      } else if (a.patch_tracker != "haste") {
-        std::cerr << "unknown --patch_tracker " << a.patch_tracker << std::endl;
+      } else if (k == "grid-centroid") {
+        tracker.setTrackManager(std::make_shared<GridCentroidTrackManager>());
+      } else {
+        std::cerr << "unknown --tracker " << k << std::endl;
         return 1;
       }
+#if X_WITH_ORIGINAL_HASTE
+      std::cerr << "HASTE frontend tracker: " << k << " (original HASTE: " << x::originalHasteSource() << ")"
+                << std::endl;
+#else
+      std::cerr << "HASTE frontend tracker: " << k << " (libx built without the original HASTE)" << std::endl;
+#endif
     }
 
     const double t_init = std::max(imu.front()[0] + a.time_offset, a.from);
@@ -206,7 +240,7 @@ namespace {
     unsigned imu_seq = 0;
     bool filter_initialized = false;
     size_t n_imu = 0, n_img = 0, n_ev = 0;
-    const double inf = std::numeric_limits<double>::infinity();
+    const double inf = std::numeric_limits<double>::max();  // "no more messages" (finite, see Args)
 
     while (true) {
       const double t_imu = i_imu < imu.size() ? imu[i_imu][0] + a.time_offset : inf;

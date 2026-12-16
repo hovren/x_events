@@ -26,6 +26,13 @@ else()
 endif()
 option(X_USE_CATKIN "Build as a catkin package (ROS). OFF: plain CMake library" ${X_USE_CATKIN_DEFAULT})
 option(X_BUILD_EXAMPLES "Plain CMake only: build the ROS-free examples in examples/" ON)
+# Fork extension: the original HASTE trackers are wrapped in src/x/haste/haste_track_manager.cpp (the only file that
+# includes HASTE headers). OFF: libx contains no HASTE code; inject a tracker (HasteTracker::setTrackManager).
+option(X_WITH_ORIGINAL_HASTE "Build the wrapper around the original HASTE trackers (default tracker of HASTEVIO)" ON)
+set(X_ORIGINAL_HASTE_SOURCE "vendored" CACHE STRING
+    "HASTE wrapped by X_WITH_ORIGINAL_HASTE: vendored (include/x/haste/{core,tracking,types}) or upstream (X_HASTE_UPSTREAM_DIR)")
+set_property(CACHE X_ORIGINAL_HASTE_SOURCE PROPERTY STRINGS vendored upstream)
+set(X_HASTE_UPSTREAM_DIR "" CACHE PATH "Checkout of github.com/ialzugaray/haste (for X_ORIGINAL_HASTE_SOURCE=upstream)")
 if(NOT X_USE_CATKIN)
   # modern policies (e.g. CMP0022: export the link interface as usage requirements) for the plain library build;
   # the catkin build keeps the upstream behaviour
@@ -208,7 +215,31 @@ set (SOURCE
   src/x/haste/efast_detector.cpp
 )
 
+if(X_WITH_ORIGINAL_HASTE)
+  list(APPEND SOURCE src/x/haste/haste_track_manager.cpp)
+  if(X_ORIGINAL_HASTE_SOURCE STREQUAL "upstream")
+    if(NOT EXISTS "${X_HASTE_UPSTREAM_DIR}/include/haste/tracking/hypothesis_tracker.hpp")
+      message(FATAL_ERROR "X_ORIGINAL_HASTE_SOURCE=upstream needs X_HASTE_UPSTREAM_DIR (checkout of ialzugaray/haste)")
+    endif()
+    # only the wrapper sees the upstream headers
+    set_source_files_properties(src/x/haste/haste_track_manager.cpp PROPERTIES
+      COMPILE_DEFINITIONS X_HASTE_UPSTREAM=1
+      INCLUDE_DIRECTORIES "${X_HASTE_UPSTREAM_DIR}/include")
+  elseif(NOT X_ORIGINAL_HASTE_SOURCE STREQUAL "vendored")
+    message(FATAL_ERROR "X_ORIGINAL_HASTE_SOURCE must be vendored or upstream")
+  endif()
+  message(STATUS "x: original HASTE tracker: ${X_ORIGINAL_HASTE_SOURCE}")
+else()
+  message(STATUS "x: built without the original HASTE tracker")
+endif()
+
 add_library (x ${SOURCE})
+
+if(X_WITH_ORIGINAL_HASTE)
+  target_compile_definitions(x PUBLIC X_WITH_ORIGINAL_HASTE=1)
+else()
+  target_compile_definitions(x PUBLIC X_WITH_ORIGINAL_HASTE=0)
+endif()
 
 target_compile_definitions(x PUBLIC -DUSING_EASY_PROFILER)
 
@@ -252,7 +283,14 @@ else()
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-  install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  if(X_WITH_ORIGINAL_HASTE)
+    install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  else()
+    # no HASTE headers without the original HASTE (avoids clashes with your own haste:: headers)
+    install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+      REGEX "x/haste/(core|tracking|types)$" EXCLUDE
+      REGEX "x/haste/(haste_track_manager|types)\\.h$" EXCLUDE)
+  endif()
   install(EXPORT xTargets NAMESPACE x:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/x)
   configure_file(cmake/xConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/xConfig.cmake @ONLY)
   install(FILES ${CMAKE_CURRENT_BINARY_DIR}/xConfig.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/x)

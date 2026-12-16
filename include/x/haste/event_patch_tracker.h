@@ -1,10 +1,10 @@
 //
-// Per-patch event tracker interface (fork extension, see README.md "Replacing the HASTE tracker").
+// Per-seed event tracker interface (fork extension, see README.md "Replacing the HASTE tracker").
 //
-// HasteTracker manages a pool of patches (seeding, discarding, EKF interpolation); each patch owns one
-// EventPatchTracker that consumes the events and reports the patch state. By default this is one of the vendored
-// HASTE trackers (Alzugaray & Chli, BMVC 2020; include/x/haste/tracking/), wrapped by HasteEventPatchTracker.
-// To use your own tracker, implement this interface and inject a factory:
+// HasteTracker drives one multi-track x::EventTrackManager (include/x/haste/event_track_manager.h). For trackers
+// that are naturally one object per seed, implement this interface instead and install a factory; HasteTracker wraps
+// it in an x::PerPatchTrackManager (include/x/haste/per_patch_track_manager.h), which passes every event to every
+// active tracker:
 //
 //   vio.setUp(params);
 //   vio.getHasteTracker().setPatchTrackerFactory(
@@ -12,9 +12,13 @@
 //         return std::make_shared<MyTracker>(t, x, y, theta);
 //       });
 //
-// Contract (as relied upon by HasteTracker::updatePatch):
+// x::makeHastePatchTracker (include/x/haste/haste_track_manager.h) is one original HASTE tracker behind this
+// interface (only with X_WITH_ORIGINAL_HASTE=ON).
+//
+// Contract (as relied upon by PerPatchTrackManager and HasteTracker::applyUpdate):
 //   - The tracker is created at the seed: time t, position (x, y) in distorted pixel coordinates, orientation theta.
-//   - pushEvent() is called for every event with ts >= the patch's current time, in time order.
+//   - pushEvent() is called for every event with ts >= the tracker's reference time (the seed time, then t() after
+//     its last kRegular/kState), in time order.
 //   - Return kOutOfRange for events the tracker ignores (e.g. outside its patch), kInitializing while it is still
 //     building its template, kState when its state (t(), x(), y(), theta()) changed, and kRegular when the event
 //     was used but the state did not change (the track's last position is then re-confirmed at time t()).

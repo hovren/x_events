@@ -87,7 +87,7 @@ namespace x {
 
     /**
      * Fork extension: access to the frontend, e.g. to inject your own event feature detector or per-patch tracker
-     * (HasteTracker::setEventFeatureDetector, HasteTracker::setPatchTrackerFactory). Call after setUp().
+     * (HasteTracker::setEventFeatureDetector, HasteTracker::setTrackManager, HasteTracker::setPatchTrackerFactory). Call after setUp().
      */
     HasteTracker &getHasteTracker() { return haste_tracker_; }
 

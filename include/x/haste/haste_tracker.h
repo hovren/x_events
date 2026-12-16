@@ -12,8 +12,11 @@
 #include <x/haste/haste_patch.h>
 #include <x/haste/event_feature_detector.h>
 #include <x/haste/event_patch_tracker.h>
+#include <x/haste/event_track_manager.h>
 
 #include <deque>
+#include <queue>
+#include <unordered_map>
 #include <limits>
 
 
@@ -45,9 +48,14 @@ namespace x {
 
 
     /**
-     * @brief update a patch with the new event, return true if patch position has been updated
+     * Not used: HasteTracker processes each event once for all patches in updatePatches() (fork extension).
      */
     bool updatePatch(AsyncPatch &patch, const Event &event) override;
+
+    /**
+     * Fork extension: passes the event once to the EventTrackManager and applies the reported track updates.
+     */
+    bool updatePatches(const Event &event) override;
 
     void setParams(const Params &params);
 
@@ -70,11 +78,22 @@ namespace x {
     }
 
     /**
-     * Fork extension: replace the per-patch tracker (default: vendored HASTE, selected by haste_tracker_type).
-     * Applies to all patches seeded afterwards; pass an empty function to restore the default. See
-     * include/x/haste/event_patch_tracker.h for the contract. Not compatible with haste_bootstrap_from_frames.
+     * Fork extension: replace the tracker. Call after setParams() (HASTEVIO::setUp) and before the first event or
+     * image; pass nullptr to restore the default (the original HASTE, x::makeHasteTrackManager, if libx was built
+     * with X_WITH_ORIGINAL_HASTE=ON). See include/x/haste/event_track_manager.h for the contract.
      */
-    void setPatchTrackerFactory(EventPatchTrackerFactory factory) { patch_tracker_factory_ = std::move(factory); }
+    void setTrackManager(EventTrackManagerPtr manager);
+
+    /**
+     * Fork extension: per-seed tracker objects instead of a multi-track manager: installs a PerPatchTrackManager
+     * (include/x/haste/per_patch_track_manager.h) around the factory. An empty function restores the default.
+     */
+    void setPatchTrackerFactory(EventPatchTrackerFactory factory);
+
+    /**
+     * The tracker in use (nullptr until the first track if the default is used).
+     */
+    const EventTrackManagerPtr &getTrackManager() const { return track_manager_; }
 
     ~HasteTracker() override;
 
@@ -90,7 +109,26 @@ namespace x {
    */
     void bootstrapFeatureKLT(HastePatch &patch, const cv::Mat &last_image, const TiledImage &current_image, Interpolator* interpolator);
 
-    EventPatchTrackerPtr createHypothesisTracker(double t, double x, double y, double theta);
+    /**
+     * Fork extension: creates the default tracker if none was injected, checks frame-bootstrapping support.
+     */
+    EventTrackManager &trackManager();
+
+    /**
+     * Fork extension: starts the track of patches_[slot] (seeded by reset()) in the EventTrackManager.
+     */
+    void startTrack(int slot);
+
+    /**
+     * Fork extension: stops the track of a patch in the EventTrackManager (idempotent).
+     */
+    void stopTrack(const HastePatch &patch);
+
+    /**
+     * Fork extension: applies one TrackUpdate to its patch (formerly the body of updatePatch); true if the patch
+     * changed.
+     */
+    bool applyUpdate(HastePatch &patch, const TrackUpdate &update);
 
     /**
      * @brief add new features
@@ -146,10 +184,20 @@ namespace x {
     // fork extension: event-based detection state
     EventFeatureDetectorPtr detector_;
     bool detector_injected_ = false;
-    EventPatchTrackerFactory patch_tracker_factory_;
+    // fork extension: multi-track tracker state
+    EventTrackManagerPtr track_manager_;
+    bool track_manager_injected_ = false;
+    std::unordered_map<int, int> track_slot_;  // track (patch) id -> index in patches_
+    std::vector<TrackUpdate> updates_;          // reused per event
+    std::vector<std::pair<int, int>> actions_;  // (slot, index in updates_ or -1 for an init timeout), per event
+    std::vector<int> timed_out_;                // slots, per event
+    // pending init timeouts: (seed time, track id), earliest first
+    std::priority_queue<std::pair<double, int>, std::vector<std::pair<double, int>>,
+                        std::greater<std::pair<double, int>>> init_deadlines_;
     std::deque<Event> det_window_;
     double first_event_t_ = -1.0;
-    double last_detection_t_ = -std::numeric_limits<double>::infinity();
+    double last_detection_t_ = 0.0;
+    bool has_detection_ = false;  // a flag, not -inf: libx is compiled with -ffinite-math-only
     struct {
       long detections = 0, seeded = 0, initialized = 0, timeouts = 0, lost_running = 0;
       double sum_init_latency = 0.0;

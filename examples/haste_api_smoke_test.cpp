@@ -3,13 +3,16 @@
 #include <x/haste/haste_vio.h>
 #include <x/vio/parameter_loader.h>
 #include <yaml-cpp/yaml.h>
+#include "centroid_patch_tracker.h"
+#include "grid_centroid_track_manager.h"
 #include <iostream>
 #include <algorithm>
 #include <cmath>
 
 int main(int argc, char **argv) {
   if (argc < 2) {
-    std::cerr << "usage: " << argv[0] << " params.yaml (e.g. x_evaluate/params_rpg_davis.yaml)" << std::endl;
+    std::cerr << "usage: " << argv[0] << " params.yaml [haste|centroid|grid-centroid] (e.g. x_evaluate/params_rpg_davis.yaml)"
+              << std::endl;
     return 1;
   }
   // same yaml loading as x_evaluate/test/evaluate.cpp (main), without ROS
@@ -29,6 +32,21 @@ int main(int argc, char **argv) {
 
   x::HASTEVIO vio;
   vio.setUp(params);
+  // fork extension: the default tracker is the original HASTE; without it (X_WITH_ORIGINAL_HASTE=OFF) or on request,
+  // use one of the toy trackers from the examples
+  std::string tracker = argc > 2 ? argv[2] : (X_WITH_ORIGINAL_HASTE ? "haste" : "grid-centroid");
+  if (tracker == "grid-centroid") {
+    vio.getHasteTracker().setTrackManager(std::make_shared<GridCentroidTrackManager>());
+  } else if (tracker == "centroid") {
+    vio.getHasteTracker().setPatchTrackerFactory(
+      [](double t, double x, double y, double theta, const x::Params &) -> x::EventPatchTrackerPtr {
+        return std::make_shared<CentroidPatchTracker>(t, x, y, theta);
+      });
+  } else if (tracker != "haste") {
+    std::cerr << "unknown tracker " << tracker << std::endl;
+    return 1;
+  }
+  std::cout << "tracker: " << tracker << std::endl;
   vio.initAtTime(1.0);
 
   // A filled 40x40 square moving diagonally at (100, 60) px/s: whenever its rounded position changes, every pixel

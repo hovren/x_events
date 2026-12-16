@@ -10,14 +10,13 @@
 #include <opencv2/video/tracking.hpp>
 
 #include <easy/profiler.h>
-#include <x/haste/tracking/correlation_tracker.hpp>
-#include <x/haste/tracking/haste_correlation_tracker.hpp>
-#include <x/haste/tracking/haste_correlation_star_tracker.hpp>
-#include <x/haste/tracking/haste_difference_tracker.hpp>
-#include <x/haste/tracking/haste_difference_star_tracker.hpp>
 #include <x/eklt/utils.h>
-#include <x/haste/haste_event_patch_tracker.h>
+#include <x/haste/per_patch_track_manager.h>
+#if X_WITH_ORIGINAL_HASTE
+#include <x/haste/haste_track_manager.h>  // declarations only; the HASTE code is in haste_track_manager.cpp
+#endif
 
+#include <algorithm>
 #include <chrono>
 #include <stdexcept>
 #include <iomanip>
@@ -34,9 +33,55 @@ void HasteTracker::setParams(const Params &params) {
   setAsyncFrontendParams(params.haste_async_frontend_params);
 
   // fork extension: event-based detection implies frame-free mode
-  setFrameFree(params.haste_event_detection, params.img_width, params.img_height);
+  setFrameFree(params.haste_event_detection, params.img_width, params.img_height, params.n_tiles_h, params.n_tiles_w,
+               params.max_feat_per_tile);
   if (params.haste_event_detection && !detector_injected_)  // keep a detector injected by the user
     detector_ = makeEventFeatureDetector(params);
+  if (!track_manager_injected_)  // the default tracker is (re)created with these params on the first track
+    track_manager_.reset();
+}
+
+void HasteTracker::setTrackManager(EventTrackManagerPtr manager) {
+  if (!track_slot_.empty())
+    throw std::logic_error("HasteTracker::setTrackManager: tracks already started; call it after setUp() and "
+                           "before processing events or images");
+  track_manager_ = std::move(manager);
+  track_manager_injected_ = static_cast<bool>(track_manager_);
+}
+
+void HasteTracker::setPatchTrackerFactory(EventPatchTrackerFactory factory) {
+  setTrackManager(factory ? std::make_shared<PerPatchTrackManager>(std::move(factory), params_) : nullptr);
+}
+
+EventTrackManager &HasteTracker::trackManager() {
+  if (!track_manager_) {
+#if X_WITH_ORIGINAL_HASTE
+    track_manager_ = makeHasteTrackManager(params_);
+#else
+    throw std::runtime_error("HasteTracker: libx was built without the original HASTE (X_WITH_ORIGINAL_HASTE=OFF); "
+                             "install a tracker with HasteTracker::setTrackManager or setPatchTrackerFactory after "
+                             "setUp()");
+#endif
+    if (params_.haste_bootstrap_from_frames && !track_manager_->supportsFrameBootstrap())
+      throw std::runtime_error("haste_bootstrap_from_frames is not supported by " + track_manager_->name());
+  }
+  return *track_manager_;
+}
+
+void HasteTracker::startTrack(int slot) {
+  HastePatch &patch = patches_[slot];
+  auto &manager = trackManager();
+  if (params_.haste_bootstrap_from_frames && !manager.supportsFrameBootstrap())
+    throw std::runtime_error("haste_bootstrap_from_frames is not supported by " + manager.name());
+  track_slot_[patch.getId()] = slot;
+  manager.addTrack(patch.getId(), patch.t_init_, patch.init_center_.x, patch.init_center_.y, 0);
+  if (params_.haste_init_timeout_s > 0 && !params_.haste_bootstrap_from_frames)
+    init_deadlines_.emplace(patch.t_init_, patch.getId());
+}
+
+void HasteTracker::stopTrack(const HastePatch &patch) {
+  if (track_slot_.erase(patch.getId()) > 0 && track_manager_)
+    track_manager_->removeTrack(patch.getId());
 }
 
 HasteTracker::~HasteTracker() {
@@ -107,7 +152,7 @@ void HasteTracker::onPostEvent() {
   // cheap checks first: full window available, rate limit, enough events, free slots
   if (t - first_event_t_ < params_.haste_det_window_s)
     return;
-  if (t - last_detection_t_ < params_.haste_det_min_interval_s)
+  if (has_detection_ && t - last_detection_t_ < params_.haste_det_min_interval_s)
     return;
   if (static_cast<int>(det_window_.size()) < params_.haste_det_min_events)
     return;
@@ -140,12 +185,13 @@ void HasteTracker::detectAndSeedFeatures(double t_end) {
     // the next kEventWindowSize in-patch events with ts >= f.t
     HastePatch &patch = patches_[index];
     patch.reset(f.pt, f.t);
-    patch.hypothesis_tracker_ = createHypothesisTracker(f.t, f.pt.x, f.pt.y, 0);
+    startTrack(index);
     logFeatureEvent("seed", patch, f.t, 0.0);
     ++n_seeded;
   }
 
   last_detection_t_ = t_end;
+  has_detection_ = true;
   ++det_stats_.detections;
   det_stats_.seeded += n_seeded;
 
@@ -165,7 +211,6 @@ void HasteTracker::initPatches(HastePatches &patches, std::vector<int> &lost_ind
 
   for (const auto & feature : features) {
     patches.emplace_back(feature, image_it->first, params_, event_perf_logger_);
-    patches.back().hypothesis_tracker_ = createHypothesisTracker(image_it->first, feature.x, feature.y, 0);
   }
 
   // fill up patches to full capacity and set all of the filled patches to lost
@@ -205,6 +250,10 @@ void HasteTracker::initPatches(HastePatches &patches, std::vector<int> &lost_ind
 void HasteTracker::onInit(const ImageBuffer::iterator &image_it) {
   // extracts corners and extracts patches around them.
   initPatches(patches_, lost_indices_, params_.haste_max_corners, image_it);
+  // fork extension: start the tracks of the seeded patches
+  for (size_t i = 0; i < patches_.size(); i++)
+    if (!patches_[i].lost_)
+      startTrack(static_cast<int>(i));
 
 //  // initializes the image gradients in x and y directions for the first image
 //  // and initializes the ceres cubic interpolator for use in the optimizer
@@ -217,42 +266,86 @@ void HasteTracker::onInit(const ImageBuffer::iterator &image_it) {
 }
 
 bool HasteTracker::updatePatch(AsyncPatch &async_patch, const Event &event) {
-  auto& patch = dynamic_cast<HastePatch&>(async_patch);
-  // if patch is lost or the event has occurred before the most recent patch timestamp do not process event
-  if (patch.lost_ || patch.getCurrentTime() > event.ts)
+  (void) async_patch; (void) event;
+  throw std::logic_error("HasteTracker::updatePatch is not used, see HasteTracker::updatePatches");
+}
+
+bool HasteTracker::updatePatches(const Event &event) {
+  // Fork extension. Equivalent to the upstream per-patch loop (AsyncFeatureTracker::updatePatches calling
+  // updatePatch for every active patch in slot order), with the tracking moved into one EventTrackManager:
+  //   1. init timeouts (formerly checked per patch before passing it the event),
+  //   2. one call to the tracker for all tracks,
+  //   3. the timeouts and updates applied in slot order, so that discarded slots end up in lost_indices_ in the same
+  //      order as before (this decides which slot the next seed gets, and thereby the order of the EKF matches).
+  if (track_slot_.empty() && init_deadlines_.empty())
     return false;
 
-  // fork extension: discard seeds that HASTE could not initialize in time (e.g. too few events in the patch)
-  if (params_.haste_init_timeout_s > 0 && !params_.haste_bootstrap_from_frames && !patch.haste_running_ &&
-      event.ts - patch.t_init_ > params_.haste_init_timeout_s) {
-    ++det_stats_.timeouts;
-    logFeatureEvent("timeout", patch, event.ts, event.ts - patch.t_init_);
-    discardPatch(patch);
-    return false;
+  timed_out_.clear();
+  while (!init_deadlines_.empty() && event.ts - init_deadlines_.top().first > params_.haste_init_timeout_s) {
+    const int id = init_deadlines_.top().second;
+    init_deadlines_.pop();
+    auto it = track_slot_.find(id);
+    if (it == track_slot_.end())
+      continue;  // already discarded
+    const HastePatch &patch = patches_[it->second];
+    if (patch.lost_ || patch.haste_running_ || patch.getCurrentTime() > event.ts)
+      continue;
+    timed_out_.push_back(it->second);
+    track_manager_->removeTrack(id);  // must not see this event any more (the slot is discarded below)
   }
 
-  auto update_type = patch.hypothesis_tracker_->pushEvent(event);
-
-  // push event to accumulate features, but don't go any further
-  if (params_.haste_bootstrap_from_frames && !patch.initialized_)
+  updates_.clear();
+  trackManager().pushEvent(event, updates_);
+  if (updates_.empty() && timed_out_.empty())
     return false;
 
-  switch (update_type) {
+  actions_.clear();
+  for (int slot : timed_out_)
+    actions_.emplace_back(slot, -1);
+  for (size_t i = 0; i < updates_.size(); i++) {
+    auto it = track_slot_.find(updates_[i].id);
+    if (it != track_slot_.end())
+      actions_.emplace_back(it->second, static_cast<int>(i));
+  }
+  std::stable_sort(actions_.begin(), actions_.end(),
+                   [](const auto &a, const auto &b) { return a.first < b.first; });
 
-    case EventPatchTracker::Update::kOutOfRange:
-    case EventPatchTracker::Update::kInitializing:
-      // skip
+  bool changed = false;
+  for (const auto &[slot, i] : actions_) {
+    HastePatch &patch = patches_[slot];
+    if (patch.lost_ || patch.getCurrentTime() > event.ts)  // as in the upstream updatePatch
+      continue;
+    if (i < 0) {
+      // fork extension: discard seeds that the tracker could not initialize in time (e.g. too few events in the patch)
+      ++det_stats_.timeouts;
+      logFeatureEvent("timeout", patch, event.ts, event.ts - patch.t_init_);
+      discardPatch(patch);
+      continue;
+    }
+    // events accumulate in the tracker, but updates are only used after KLT bootstrapping
+    if (params_.haste_bootstrap_from_frames && !patch.initialized_)
+      continue;
+    changed |= applyUpdate(patch, updates_[i]);
+  }
+  return changed;
+}
+
+bool HasteTracker::applyUpdate(HastePatch &patch, const TrackUpdate &update) {
+  switch (update.type) {
+    case TrackUpdateType::kLost:
+      discardPatch(patch);
       return false;
-    case EventPatchTracker::Update::kRegular:
+    case TrackUpdateType::kRegular:
       // confirm last position
-      patch.confirmLastPosition(patch.hypothesis_tracker_->t());
+      patch.confirmLastPosition(update.t);
       break;
-    case EventPatchTracker::Update::kState: {
-      const double t_state = patch.hypothesis_tracker_->t();
-      const cv::Point2d c_state{patch.hypothesis_tracker_->x(), patch.hypothesis_tracker_->y()};
+    case TrackUpdateType::kState: {
+      const double t_state = update.t;
+      const cv::Point2d c_state{update.x, update.y};
 
       if (!patch.haste_running_) {
-        // first state: HASTE has just built its template (at the time of the middle event of its event window)
+        // first state: the tracker has just built its template (HASTE: at the time of the middle event of its event
+        // window)
         patch.haste_running_ = true;
         patch.t_haste_init_ = t_state;
         ++det_stats_.initialized;
@@ -260,7 +353,7 @@ bool HasteTracker::updatePatch(AsyncPatch &async_patch, const Event &event) {
         logFeatureEvent("init", patch, t_state, t_state - patch.t_init_);
 
         if (params_.haste_fix_init_track && !params_.haste_bootstrap_from_frames) {
-          // Fix A: start the track at the HASTE initialization instead of appending to the seed point. Otherwise
+          // Fix A: start the track at the tracker initialization instead of appending to the seed point. Otherwise
           // (t_seed, seed) -> (t_state, seed) is a stationary segment, which the interpolator turns into a zero-flow
           // feature measurement, although nothing is known about the motion between t_seed and t_state.
           patch.resetTrack(t_state, c_state);
@@ -291,7 +384,6 @@ void HasteTracker::addFeatures(std::vector<int> &lost_indices, const ImageBuffer
 
     for (const auto & feature : features) {
       patches.emplace_back(feature, image_it->first, params_, event_perf_logger_);
-      patches.back().hypothesis_tracker_ = createHypothesisTracker(image_it->first, feature.x, feature.y, 0);
     }
 
 //    // pass the new image to the optimizer to use for future optimizations
@@ -361,7 +453,7 @@ void HasteTracker::resetPatches(HastePatches &new_patches, std::vector<int> &los
 //    auto grad = std::make_pair(p_I_x.clone(), p_I_y.clone());
 
     patches_[index].reset(reset_patch.getCenter(), reset_patch.t_init_);
-    patches_[index].hypothesis_tracker_ = createHypothesisTracker(reset_patch.t_init_, reset_patch.init_center_.x, reset_patch.init_center_.y, 0);
+    startTrack(index);
 //    setBatchSize(patches_[index], params_.eklt_displacement_px);
 //
     lost_indices.erase(lost_indices.begin() + i);
@@ -395,6 +487,7 @@ void HasteTracker::bootstrapFeatureKLT(HastePatch &patch, const cv::Mat &last_im
   bool should_discard = bool(patch.getCenter().y < 0 || patch.getCenter().y >= params_.img_height || patch.getCenter().x < 0 ||
                              patch.getCenter().x >= params_.img_width);
   if (should_discard) {
+    stopTrack(patch);
     patch.lost_ = true;
     lost_indices_.push_back(&patch - &patches_[0]);
   } else {
@@ -405,14 +498,8 @@ void HasteTracker::bootstrapFeatureKLT(HastePatch &patch, const cv::Mat &last_im
 //    if (error > 5) {
 //      std::cerr << "Patch completely off already: HASTE: " << patch.hypothesis_tracker_->x() << ", " << patch.hypothesis_tracker_->y() << " KLT: " << next_points[0] << std::endl;
 //    }
-    // bootstrapping manipulates HASTE internals: only possible with the default (HASTE) patch tracker
-    auto haste_adapter = std::dynamic_pointer_cast<HasteEventPatchTracker>(patch.hypothesis_tracker_);
-    if (!haste_adapter)
-      throw std::runtime_error("haste_bootstrap_from_frames requires the default HASTE patch tracker");
-    const auto &haste_tracker = haste_adapter->haste();
-    const auto &[et, ex, ey] =  haste_tracker->event_window().middleEvent();
-    haste::CorrelationTracker::Hypothesis bootstrapped_hypothesis {et, next_points[0].x, next_points[0].y, 0};
-
+    // fork extension: the template is built by the tracker (it uses HASTE internals), see
+    // HasteTrackManager::bootstrapTrack in haste_track_manager.cpp
     double v_m;
     if (params_.haste_bootstrap_with_unit_length_of) {
       v_m = 1;
@@ -420,64 +507,11 @@ void HasteTracker::bootstrapFeatureKLT(HastePatch &patch, const cv::Mat &last_im
       double distance = sqrt(klt_delta_x*klt_delta_x + klt_delta_y*klt_delta_y);
       v_m = distance / (current_image.getTimestamp() - patch.t_init_);
     }
-
-    haste::HypothesisPatchTracker::Patch new_template;
-
-
-    // same code as in EKLT error
-    for (size_t y=0; y< haste::HypothesisPatchTracker::kPatchSize; ++y) {
-      for (size_t  x=0; x<haste::HypothesisPatchTracker::kPatchSize; ++x) {
-        double x_p = next_points[0].x + static_cast<double>(x) - haste::HypothesisPatchTracker::kPatchSizeHalf;
-        double y_p = next_points[0].y + static_cast<double>(y) - haste::HypothesisPatchTracker::kPatchSizeHalf;
-
-        // g for gradient
-        double g[2];
-        interpolator->Evaluate(y_p, x_p, g);
-
-        new_template(y, x) = v_m * cos(opt_flow_angle) * g[0] +  v_m * sin(opt_flow_angle) * g[1];
-      }
-    }
-
-    new_template = ((new_template - new_template.minCoeff()) / (new_template.maxCoeff() - new_template.minCoeff())).matrix();
-
-    haste_tracker->initializeTrackerWithTemplate(new_template, bootstrapped_hypothesis);
+    trackManager().bootstrapTrack(patch.getId(), current_image_it_->first, next_points[0].x, next_points[0].y,
+                                  opt_flow_angle, v_m,
+                                  [interpolator](double x, double y, double *g) { interpolator->Evaluate(y, x, g); });
     patch.initialized_ = true;
   }
-}
-
-
-EventPatchTrackerPtr HasteTracker::createHypothesisTracker(double t, double x, double y, double theta) {
-  // fork extension: user-provided per-patch tracker
-  if (patch_tracker_factory_) {
-    auto tracker = patch_tracker_factory_(t, x, y, theta, params_);
-    if (!tracker)
-      throw std::runtime_error("patch tracker factory returned nullptr");
-    return tracker;
-  }
-
-  return makeHastePatchTracker(t, x, y, theta, params_);
-}
-
-EventPatchTrackerPtr x::makeHastePatchTracker(double t, double x, double y, double theta, const Params &params) {
-  HypothesisTrackerPtr haste_tracker;
-  switch (params.haste_tracker_type) {
-    case HasteTrackerType::CORRELATION:
-      haste_tracker = std::make_shared<haste::CorrelationTracker>(t, x, y, theta);
-      break;
-    case HasteTrackerType::HASTE_CORRELATION:
-      haste_tracker = std::make_shared<haste::HasteCorrelationTracker>(t, x, y, theta);
-      break;
-    case HasteTrackerType::HASTE_CORRELATION_STAR:
-      haste_tracker = std::make_shared<haste::HasteCorrelationStarTracker>(t, x, y, theta);
-      break;
-    case HasteTrackerType::HASTE_DIFFERENCE:
-      haste_tracker = std::make_shared<haste::HasteDifferenceTracker>(t, x, y, theta);
-      break;
-    case HasteTrackerType::HASTE_DIFFERENCE_STAR:
-    default:
-      haste_tracker = std::make_shared<haste::HasteDifferenceStarTracker>(t, x, y, theta);
-  }
-  return std::make_shared<HasteEventPatchTracker>(std::move(haste_tracker));
 }
 
 
@@ -494,6 +528,7 @@ void HasteTracker::onNewImageReceived() {
 
 void HasteTracker::discardPatch(AsyncPatch &async_patch) {
   HastePatch& patch = dynamic_cast<HastePatch&>(async_patch);
+  stopTrack(patch);  // fork extension
   // if the patch has been lost record it in lost_indices_
   patch.lost_ = true;
   lost_indices_.push_back(&patch - &patches_[0]);
@@ -503,32 +538,3 @@ void HasteTracker::discardPatch(AsyncPatch &async_patch) {
     logFeatureEvent("lost", patch, patch.getCurrentTime(), patch.getCurrentTime() - patch.t_haste_init_);
   }
 }
-
-
-// ---------------------------------------------------------------------------------------------------------------------
-// HasteEventPatchTracker (include/x/haste/haste_event_patch_tracker.h). Implemented here because the vendored HASTE
-// headers define non-inline functions and can therefore only be included in a single translation unit.
-
-EventPatchTracker::Update HasteEventPatchTracker::pushEvent(const Event &event) {
-  // identical call to the one HasteTracker::updatePatch made before the interface was introduced
-  switch (haste_->pushEvent(event.ts, event.x, event.y)) {
-    case haste::HypothesisPatchTracker::kOutOfRange:
-      return Update::kOutOfRange;
-    case haste::HypothesisPatchTracker::kInitializingEvent:
-      return Update::kInitializing;
-    case haste::HypothesisPatchTracker::kRegularEvent:
-      return Update::kRegular;
-    case haste::HypothesisPatchTracker::kStateEvent:
-    default:
-      return Update::kState;
-  }
-}
-
-double HasteEventPatchTracker::t() const { return haste_->t(); }
-double HasteEventPatchTracker::x() const { return haste_->x(); }
-double HasteEventPatchTracker::y() const { return haste_->y(); }
-double HasteEventPatchTracker::theta() const { return haste_->theta(); }
-
-// The documentation (README.md, event_feature_detector.h) states the number of in-patch events HASTE needs before
-// its first state; keep it in sync with the vendored tracker.
-static_assert(haste::HypothesisPatchTracker::kEventWindowSize == 97, "update the docs: HASTE event window size");

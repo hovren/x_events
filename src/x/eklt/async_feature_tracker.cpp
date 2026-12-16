@@ -115,9 +115,8 @@ std::vector<x::MatchList> x::AsyncFeatureTracker::processEvents(const EventArray
     onEvent(ev);
 
     // go through each patch and update the event frame with the new event
-    for (AsyncPatch* patch: getActivePatches()) {
-      did_some_patch_change |= updatePatch(*patch, ev);
-    }
+    // (fork extension: overridable, the default loops over getActivePatches() and calls updatePatch())
+    did_some_patch_change |= updatePatches(ev);
 
     // fork extension: in frame-free mode images are only kept for visualization (see processImage)
     if (!frame_free_ && updateFirstImageBeforeTime(most_current_time_, current_image_it_)) // enter if new image found
